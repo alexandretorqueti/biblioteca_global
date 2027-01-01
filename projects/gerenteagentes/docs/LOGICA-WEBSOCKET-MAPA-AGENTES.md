@@ -207,24 +207,36 @@ Tabela: `migrations/0085_realtime_event_outbox.sql` — UNIQUE em `event_id`, í
 `motor-v3/src/realtime/RealtimeOutboxDispatcher.ts` (162 linhas). Loop de 1s (`intervalMs ?? 1_000`,
 `timer.unref()`), com guarda de reentrância (`flushing`).
 
-**Ordenação por tarefa (head-of-line):** só publica a linha se não houver anterior da mesma tarefa que AINDA será reenviada (`pending`, ou `failed` com `attempts < MOTOR_OUTBOX_MAX_ATTEMPTS`). Linhas terminais (`dead`) não bloqueiam eventos subsequentes:
+**Ordenação por tarefa (head-of-line com janela de desordem — task-p2-1359):** um antecessor da
+mesma tarefa bloqueia a linha somente se ainda puder ser entregue E estiver perto: dentro da janela
+de N sequências (`disorderWindowN`, default 5); ou `pending`/`dead` em qualquer distância (buraco
+real que ainda pode/precisa ser entregue); ou `failed` dentro do seu backoff
+(`next_attempt_at > NOW()`). Linhas `published`/`superseded` nunca bloqueiam; um `failed` fora da
+janela e com backoff vencido é **puladо** — o salto é registrado em log estruturado (um por
+ciclo/linha). A própria linha só entra na seleção quando seu backoff venceu:
 
 ```sql
 SELECT ... FROM realtime_event_outbox o
  WHERE o.delivery_status IN ('pending','failed')
-   AND (o.next_attempt_at IS NULL OR o.next_attempt_at <= ?)
+   AND (o.next_attempt_at IS NULL OR o.next_attempt_at <= NOW())
    AND (o.task_id = 0 OR NOT EXISTS (
         SELECT 1 FROM realtime_event_outbox earlier
          WHERE earlier.task_id = o.task_id
            AND earlier.per_task_seq < o.per_task_seq
-           AND (earlier.delivery_status = 'pending'
-             OR (earlier.delivery_status = 'failed' AND earlier.attempts < ?))))
+           AND earlier.delivery_status NOT IN ('published', 'superseded')
+           AND (earlier.per_task_seq > CAST(o.per_task_seq AS SIGNED) - ?
+             OR earlier.delivery_status IN ('pending', 'dead')
+             OR (earlier.delivery_status IN ('failed') AND earlier.next_attempt_at > NOW()))))
  ORDER BY o.task_id ASC, o.per_task_seq ASC LIMIT 100
 ```
 
-(`?` final = teto de tentativas: env `MOTOR_OUTBOX_MAX_ATTEMPTS`, default 10; ver também dead-letter/backoff na seção do dispatcher.)
+(`?` = `disorderWindowN`; teto de tentativas por linha `maxLineAttempts` → linha esgotada vira
+`dead` e sai da seleção — ver migration motor `0019_realtime_outbox_dead_backoff`.)
 
-`task_id = 0` é a raia isolada da atividade do motor (seção 5). Um evento `failed` VIVO **bloqueia os seguintes da mesma tarefa** até ser entregue — garantia de ordem por tarefa, ao custo de starvation se o ingresso estiver fora (alerta persistente após 5 falhas consecutivas); uma linha terminal (`dead`) deixa de bloquear. A seleção considera apenas linhas vivas para fins de bloqueio.
+`task_id = 0` é a raia isolada da atividade do motor (seção 5). A ordem por tarefa é mantida dentro
+da janela; fora dela, um único `failed` com backoff longo deixa de prender a cauda inteira da tarefa
+(starvation observada no incidente pós-deploy: linhas atrás do `failed` nunca eram entregues enquanto
+novas entravam na mesma fila bloqueada). Alerta persistente após 5 falhas consecutivas de ciclo.
 
 **Entrega** (`publishRow`): POST no ingresso com `idempotency-key: eventId`; sucesso →
 `delivery_status='published', published_at=NOW(), attempts+1`; falha → `'failed', attempts+1, last_error`.

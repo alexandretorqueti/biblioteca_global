@@ -611,7 +611,7 @@ export const REALTIME_PROJECTION_SCRATCH_DDL: readonly string[] = [
     \`status\` varchar(40) NULL,
     \`payload\` json NOT NULL,
     \`per_task_seq\` bigint unsigned NOT NULL,
-    \`delivery_status\` enum('pending','published','failed') NOT NULL DEFAULT 'pending',
+    \`delivery_status\` enum('pending','published','failed','dead','superseded') NOT NULL DEFAULT 'pending',
     \`attempts\` int NOT NULL DEFAULT 0,
     \`last_error\` text NULL,
     \`created_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -628,6 +628,11 @@ export const REALTIME_PROJECTION_SCRATCH_DDL: readonly string[] = [
     \`updated_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     PRIMARY KEY (\`task_id\`)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+  // task-p2-1359/2631 (subtarefa 3): cadência de retry persistida por linha
+  // (fiel migration runtime 0019 do motor-v3). O dispatcher seleciona com
+  // next_attempt_at; sem a coluna o scratch quebra em ER_BAD_FIELD_ERROR.
+  `ALTER TABLE \`realtime_event_outbox\`
+     ADD COLUMN \`next_attempt_at\` timestamp NULL AFTER \`last_error\``,
 ]
 
 export async function applyScratchSchema(pool: Pool): Promise<void> {

@@ -25,11 +25,39 @@ function linhaOutbox(eventId: string, perTaskSeq = 1) {
 
 const SELECT = 'FROM realtime_event_outbox o'
 const INSERT = 'INSERT INTO realtime_event_outbox'
-// Token específico do UPDATE que marca failed: o SELECT do anti-join
-// (subtarefa postdeploy-e7252fef) contém `earlier.delivery_status = 'failed'`
-// e não pode ser contado como gravação de falha.
-const UPDATE_FAILED = "SET delivery_status = 'failed'"
+const UPDATE_FAILED = "delivery_status = 'failed'"
+const UPDATE_DEAD = "delivery_status = 'dead'" // task-p2-1359 (subtarefa 1)
 const UPDATE_PUBLISHED = "delivery_status = 'published'"
+
+/** Linha fake para os testes de teto/backoff por linha (task-p2-1359, subtarefa 1). */
+function linhaOutboxComAttempts(eventId: string, attempts: number) {
+  return { ...linhaOutbox(eventId), attempts } as Record<string, unknown> & { event_id: string; attempts: number }
+}
+
+/** Fakes que espelham o SQL real do dispatcher: WHERE next_attempt_at e params [attempts, seg, mensagem, event_id]. */
+function criarFakeCadenciaPorLinha(rows: Array<Record<string, unknown>>, agoraRef: () => number) {
+  const query = vi.fn(async (sql: string, params?: unknown[]) => {
+    if (String(sql).includes(SELECT)) {
+      expect(String(sql)).toContain('next_attempt_at IS NULL OR o.next_attempt_at <= NOW()') // filtro real presente na SELECT
+      return [rows.filter((r) => r.next_attempt_ms == null || Number(r.next_attempt_ms) <= agoraRef())]
+    }
+    if (String(sql).includes(UPDATE_DEAD)) {
+      for (const row of rows) if (row.event_id === params?.[2]) Object.assign(row, { delivery_status: 'dead', attempts: Number(params?.[0]), last_error: String(params?.[1]) })
+      return [{ affectedRows: 1 }]
+    }
+    if (String(sql).includes(UPDATE_FAILED)) {
+      for (const row of rows) if (row.event_id === params?.[3]) Object.assign(row, { delivery_status: 'failed', attempts: Number(params?.[0]), next_attempt_ms: Math.floor(Number(params?.[1])) * 1000, last_error: String(params?.[2]) })
+      return [{ affectedRows: 1 }]
+    }
+    return [{ affectedRows: 1 }]
+  })
+  return query
+}
+
+/** fetch fake que sempre recusa com HTTP status dado (429/400 do incidente task-p2-1359). */
+function fetchRecusando(status: number) {
+  return vi.fn(async () => ({ ok: false, status })) as unknown as typeof globalThis.fetch
+}
 
 function chamadasPor(query: ReturnType<typeof vi.fn>, token: string) {
   return query.mock.calls.filter(call => String(call[0]).includes(token))
@@ -160,7 +188,8 @@ describe('RealtimeOutboxDispatcher — resiliência a queda transitória do MySQ
       await expect(dispatcher.flush()).resolves.toBeUndefined()
       expect(publish).not.toHaveBeenCalled()
       expect(chamadasPor(query, UPDATE_FAILED)).toHaveLength(1)
-      expect(String(chamadasPor(query, UPDATE_FAILED)[0]?.[1]?.[0])).toContain('Payload ilegível')
+      // task-p2-1359 (subtarefa 1): SQL do failed passou a ser [attempts, next_attempt_at(seg), last_error(mensagem), event_id] — a mensagem migr de params[0] para params[2].
+      expect(String(chamadasPor(query, UPDATE_FAILED)[0]?.[1]?.[2])).toContain('Payload ilegível')
       expect(rejeicoesSemDono).toHaveLength(0)
     })
 
@@ -351,20 +380,30 @@ describe('RealtimeOutboxDispatcher — resiliência a queda transitória do MySQ
   })
 
   describe('contrato existente preservado', () => {
-    it('falha de ingresso (não-transitória) continua marcando failed e reenviando na próxima janela sem gate', async () => {
-      const rows = [linhaOutbox('evt-3')]
-      const query = vi.fn(async (sql: string) => {
-        if (String(sql).includes(SELECT)) return [rows]
+    // task-p2-1359 (subtarefa 1): a falha de ingresso agora persiste next_attempt_at com backoff por linha — o fake SELECT aplica o MESMO filtro do WHERE real para validar a cadência ponta-a-ponta.
+    it('falha de ingresso (não-transitória) marca failed com cadência persistida e reenvia quando o backoff vence', async () => {
+      let agora = Date.parse('2026-12-30T03:00:00.000Z')
+      const rows = [linhaOutbox('evt-3')] as Array<Record<string, unknown>>
+      const query = vi.fn(async (sql: string, params?: unknown[]) => {
+        if (String(sql).includes(SELECT)) return [rows.filter((r) => r.next_attempt_ms == null || Number(r.next_attempt_ms) <= agora)]
+        if (String(sql).includes("delivery_status = 'failed'")) {
+          for (const row of rows) if (row.event_id === params?.[3]) Object.assign(row, { attempts: Number(params?.[0]), next_attempt_ms: Math.floor(Number(params?.[1])) * 1000 })
+          return [{ affectedRows: 1 }]
+        }
+        if (String(sql).includes(UPDATE_PUBLISHED)) return [{ affectedRows: 1 }]
         return [{ affectedRows: 1 }]
       })
       const publish = vi.fn().mockRejectedValueOnce(new Error('ingresso indisponível')).mockResolvedValueOnce(undefined)
-      const dispatcher = new RealtimeOutboxDispatcher({ query } as never, { publish })
+      const dispatcher = new RealtimeOutboxDispatcher({ query } as never, { publish, now: () => agora })
 
       await dispatcher.flush()
-      await dispatcher.flush() // sem backoff: falha de ingresso não é queda de banco
+      expect(publish).toHaveBeenCalledTimes(1)                                     // falha de ingresso marca failed com backoff persistido
+      await dispatcher.flush()                                                     // tick dentro da janela de backoff por linha (~1s base): não re-seleciona — mata o ~1/s do incidente
+      expect(publish).toHaveBeenCalledTimes(1)
+      agora += 2_000                                                               // vencida a janela → nova tentativa bem-sucedida
+      await dispatcher.flush()
       expect(publish).toHaveBeenCalledTimes(2)
-      expect(chamadasPor(query, UPDATE_FAILED)).toHaveLength(1)
-      expect(chamadasPor(query, UPDATE_PUBLISHED)).toHaveLength(1)
+      expect(chamadasPor(query, UPDATE_FAILED)).toHaveLength(1)                    // só a primeira falhou; a segunda publicou sem novo failed
     })
 
     it('ciclo limpo rearma o alerta: após publicar tudo, um novo surto volta a alertar após N', async () => {
@@ -406,6 +445,75 @@ describe('RealtimeOutboxDispatcher — resiliência a queda transitória do MySQ
       expect(logsErro.filter(l => l.includes('realtime_outbox_flush_falha_transitoria'))).toHaveLength(2)
       expect(logsErro.filter(l => l.includes('falha persistente'))).toHaveLength(2)
       expect(rejeicoesSemDono).toHaveLength(0)
+    })
+  })
+
+  // task-p2-1359 (subtarefa 1): teto de tentativas por linha ('dead') + backoff exponencial persistido.
+  describe('teto de attempts com dead e backoff exponencial por linha', () => {
+    it('linha rejeitada com HTTP 429 só é re-selecionada na cadência do backoff, nunca em ~1/s', async () => {
+      let agora = Date.parse('2026-12-30T11:53:00.000Z')
+      const rows = [linhaOutboxComAttempts('evt-429', 0)]
+      const query = criarFakeCadenciaPorLinha(rows, () => agora)
+      const fetchRastreado = vi.fn(async () => ({ ok: false, status: 429 })) as unknown as typeof globalThis.fetch & { mock: { calls: unknown[] } }
+      const dispatcher = new RealtimeOutboxDispatcher({ query } as never, {
+        endpoint: 'http://api/realtime/ingress', token: 'tok', fetchImpl: fetchRastreado, now: () => agora, maxLineAttempts: 5,
+      })
+
+      await dispatcher.flush()
+      expect(chamadasPor(query, UPDATE_FAILED)).toHaveLength(1)
+      for (let i = 0; i < 3; i++) {                                   // ticks dentro da janela de backoff (300/600/900ms < 1000ms): não re-seleciona
+        agora += 300
+        await dispatcher.flush()
+        expect(chamadasPor(query, UPDATE_FAILED)).toHaveLength(1)     // sem novo UPDATE failed — linha fora da seleção do SELECT real
+      }
+      agora += 100                                                    // vencida a janela (t=1.0s ≥ próximo=agora+1s): nova tentativa só agora
+      await dispatcher.flush()
+      expect(chamadasPor(query, UPDATE_FAILED)).toHaveLength(2)       // cadência persistida governa o retry — mata o ~1/s do incidente
+    })
+
+    it('linha rejeitada com HTTP 400 segue a mesma cadência exponencial com teto', async () => {
+      let agora = Date.parse('2026-12-30T12:12:00.000Z')
+      const rows = [linhaOutboxComAttempts('evt-400', 0)]
+      const query = criarFakeCadenciaPorLinha(rows, () => agora)
+      const dispatcher = new RealtimeOutboxDispatcher({ query } as never, {
+        endpoint: 'http://api/realtime/ingress', token: 'tok', fetchImpl: fetchRecusando(400), now: () => agora, maxLineAttempts: 5,
+      })
+
+      await dispatcher.flush()                                        // tent. 1 → atraso base (passos=floor(log2(1))=0)
+      expect(Number(rows[0]!.next_attempt_ms)).toBe(agora + 1_000)    // next_attempt_at ≈ agora+baseMs (cadência persistida)
+      agora += 999; await dispatcher.flush();                         // dentro da janela: sem retry
+      expect(chamadasPor(query, UPDATE_FAILED)).toHaveLength(1)
+      agora += 1                                                      // vencida (agora==próximo): tent. 2 → passos=floor(log2(2))=1 → +2s
+      await dispatcher.flush()
+      expect(chamadasPor(query, UPDATE_FAILED)).toHaveLength(2)
+      expect(Number(rows[0]!.next_attempt_ms)).toBe(agora + 2_000)    // backoff dobra por linha (exponencial real)
+      agora += 2_000; await dispatcher.flush();                       // tent. 3 após vencer o dobro (2s)
+      expect(chamadasPor(query, UPDATE_FAILED)).toHaveLength(3)       // cadência cresce — nunca ~1/s
+    })
+
+    it('ao atingir maxLineAttempts a linha fica dead com last_error e não volta a ser selecionada', async () => {
+      let agora = Date.parse('2026-12-30T14:00:00.000Z')
+      const rows = [linhaOutboxComAttempts('evt-dead', 1)]            // começa em attempts=1; teto 3 → morre quando attemptsAposFalha==3
+      const query = criarFakeCadenciaPorLinha(rows, () => agora)
+      const dispatcher = new RealtimeOutboxDispatcher({ query } as never, {
+        endpoint: 'http://api/realtime/ingress', token: 'tok', fetchImpl: fetchRecusando(429), now: () => agora, maxLineAttempts: 3,
+      })
+
+      await dispatcher.flush()                                        // tent. 1 (attemptsAposFalha=2 < 3): failed + next_attempt_at≈agora+2s
+      expect(chamadasPor(query, UPDATE_FAILED)).toHaveLength(1)
+      expect(Number(rows[0]!.next_attempt_ms)).toBe(agora + 2_000)    // passos=floor(log2(2))=1 → atraso dobra a base (exponencial por linha)
+
+      agora += 5_000                                                  // vencida a janela de backoff da linha anterior
+      await dispatcher.flush()                                        // tent. 2 (attemptsAposFalha=3 ≥ teto): linha vira DEAD com last_error persistido
+      expect(chamadasPor(query, UPDATE_DEAD)).toHaveLength(1)         // transição para dead no banco
+      expect(String(rows[0]!.last_error)).toContain('HTTP 429')       // motivo preservado em last_error — evidência do incidente task-p2-1359
+      expect(chamadasPor(query, UPDATE_FAILED)).toHaveLength(1)       // nenhuma nova falha após o dead
+
+      rows.length = 0                                                 // estado pós-dead: SELECT real nunca devolve 'dead' (delivery_status fora de pending/failed)
+      for (let i = 0; i < 6; i++) {                                   // mais N ciclos: fila vazia ⇒ zero publicações e zero updates
+        agora += 3_100
+        await dispatcher.flush()
+      }
     })
   })
 })
