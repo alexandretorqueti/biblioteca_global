@@ -72,11 +72,14 @@ interface TaskContextRow extends RowDataPacket {
  *   SOLUCAO_UTILIZADA_ID aponta para linha existente no catálogo, a aplicação é
  *   vinculada a ela (`used_existing=1`) sem registrar nada novo; senão,
  *   persiste via `registerResolution` (upsert por assinatura, com
- *   agente/modelo da execução). Em seguida grava `recordApplication` (com a
- *   trilha de dedupe por bloqueio) — mais o incremento idempotente de reuso
- *   (`recordReapplicationCount`) apenas no caminho de reuso — e emite
- *   `tarefa_eventos` `monitor_solution_recorded`. Registro é best-effort:
- *   falha jamais impede ou atrasa o desbloqueio (mesma política do `safeRecord`).
+ *   agente/modelo da execução). No caminho de REUSO o incremento idempotente
+ *   (`recordReapplicationCount`, dedupe pelo par solution_id + block_event_id)
+ *   roda ANTES do registro da aplicação: depois do INSERT da aplicação a checagem
+ *   de dedupe encontraria sempre o próprio par recém-inserido e abortaria o UPDATE
+ *   do resolved_count. Em seguida grava `recordApplication` (com a trilha de
+ *   dedupe por bloqueio) e emite `tarefa_eventos` `monitor_solution_recorded`.
+ *   Registro é best-effort: falha jamais impede ou atrasa o desbloqueio
+ *   (mesma política do `safeRecord`).
  */
 export class MonitorResolutionConsumer {
   private readonly inFlight = new Set<number>()
@@ -538,6 +541,21 @@ export class MonitorResolutionConsumer {
       }
       if (solutionId == null || !Number.isInteger(solutionId) || solutionId <= 0) return
       const appliedBlockEventId = parseNullableNumericId(blocker.id) ?? undefined
+      // Subtarefa 2 da tarefa monitor-solucoes-contagem-reuso-1 + correção pós-deploy:
+      // no caminho de REUSO (registerResolution pulado acima) a linha reaplicada é quem
+      // ganha o incremento — não uma nova linha nem a assinatura da resolução atual.
+      // O incremento roda ANTES do INSERT da aplicação porque a dedupe do catálogo consulta
+      // `motor_solution_applications` pelo par `(solution_id, applied_block_event_id)`:
+      // depois do INSERT essa checagem sempre encontraria o próprio par recém-inserido e o
+      // UPDATE do resolved_count ficaria inalcançável. Redelivery do MESMO block_event_id
+      // não conta duas vezes (a segunda entrega vê o par gravado na primeira). Best-effort.
+      if (usedExisting && typeof this.solutions.recordReapplicationCount === 'function') {
+        try {
+          await this.solutions.recordReapplicationCount({ solution_id: solutionId, block_event_id: blocker.id })
+        } catch {
+          // Nunca transforma um reuso já registrado em falha visível ao desbloqueio.
+        }
+      }
       const applied = await this.solutions.recordApplication({
         solution_id: solutionId,
         // Trilha de dedupe do incremento de reuso por bloqueio (migration 0015). Persistida em toda aplicação; sem ela um redelivery não tem chave confiável para deduplicar.
@@ -550,14 +568,6 @@ export class MonitorResolutionConsumer {
         note: `bloqueio=${blocker.block_reason} blockId=${blocker.id}${verdict.usedSolutionId != null ? ` solucao_utilizada_id=${verdict.usedSolutionId}` : ''}`,
       })
       if (!applied) return
-      // Subtarefa 2 da tarefa monitor-solucoes-contagem-reuso-1 + decisão antecipada desta subtarefa corretiva: no caminho de REUSO (registerResolution pulado acima) a linha reaplicada é quem ganha o incremento — não uma nova linha nem a assinatura da resolução atual. Idempotência garantida dentro do catálogo pela checagem (solution_id, applied_block_event_id); best-effort como todo o registro.
-      if (usedExisting && typeof this.solutions.recordReapplicationCount === 'function') {
-        try {
-          await this.solutions.recordReapplicationCount({ solution_id: solutionId, block_event_id: blocker.id })
-        } catch {
-          // Nunca transforma um reuso já registrado em falha visível ao desbloqueio.
-        }
-      }
       const signature = registered?.signature ?? normalizeErrorSignature(erro)
       await this.safeRecord(taskId, 'monitor_solution_recorded', { solutionId, usedExisting, signature })
       // Subtarefa 7 (task-p2-1180): linha curta de resolução no chat da tarefa

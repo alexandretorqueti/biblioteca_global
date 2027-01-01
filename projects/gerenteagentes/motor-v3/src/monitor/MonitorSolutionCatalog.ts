@@ -409,6 +409,12 @@ export class MonitorSolutionCatalog {
    * (assinatura determinística da subtarefa 1), então nunca há dupla contagem:
    * este método atua APENAS no caminho de reuso.
    *
+   * **Ordem de chamada obrigatória:** deve ser invocado ANTES do
+   * `recordApplication` do mesmo par `(solution_id, applied_block_event_id)`.
+   * Quando chamado depois do INSERT, a própria aplicação recém-gravada faz a
+   * checagem de dedupe retornar total > 0 e o incremento é abortado — motivo da
+   * correção pós-deploy que moveu a chamada no MonitorResolutionConsumer.
+   *
    * Best-effort por contrato do catálogo: qualquer falha é logada como warning e
    * retornam-se `false`/`null`; jamais propaga exceção ao chamador.
    */
