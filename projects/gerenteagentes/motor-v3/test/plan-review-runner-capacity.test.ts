@@ -47,6 +47,8 @@ interface DbOptions {
   limits?: Record<string, Record<string, unknown>>
   /** Contagem de revisões vivas no momento da decisão (mutável — simula liberação). */
   reviewCount?: () => number
+  /** Mapa external_id -> id numérico em `tarefas` (para resolução string→numérico). */
+  taskIds?: Record<string, number>
 }
 
 function makeDb(options: DbOptions) {
@@ -54,6 +56,11 @@ function makeDb(options: DbOptions) {
   const query = vi.fn(async (sql: string, params: readonly unknown[] = []) => {
     calls.push({ sql, params })
     const normalized = sql.replace(/\s+/g, ' ').trim()
+    if (normalized.includes('SELECT id FROM tarefas')) {
+      const key = String(params[0] ?? '')
+      const id = options.taskIds?.[key]
+      return [id !== undefined ? [{ id }] : [], []]
+    }
     if (normalized.includes('project_model_selection')) {
       return [options.chain.map(pair => ({ model: pair.model, provider: pair.provider ?? null })), []]
     }
@@ -169,6 +176,14 @@ describe('cadeia saturada — espera durável plan_review sem consumir tentativa
     expect(waitSql[0]?.params).toContain('provider')
     expect(waitSql[0]?.params).toContain(1391)
 
+    // No ramo exhausted, a espera durável é limpa para não ficar órfã quando o
+    // TaskCoordinator materializar o plano do analista em seguida.
+    const waitClear = db.calls.filter(call =>
+      call.sql.includes('task_runtime_facts') && call.sql.includes('capacity_wait_phase = NULL'))
+    expect(waitClear.length).toBeGreaterThan(0)
+    expect(waitClear[0]?.params).toContain(1391)
+    expect(waitClear[0]?.params).toContain(PLAN_REVIEW_CAPACITY_WAIT_REASON)
+
     // Sinalização plan_review_skipped com reason capacity_wait.
     expect(signals.some(s => s.code === PLAN_REVIEW_SKIPPED_SIGNATURE && s.payload.reason === 'capacity_wait')).toBe(true)
   })
@@ -242,5 +257,87 @@ describe('liberação da cota — a revisão retoma e roda', () => {
     const waitClear = db.calls.find(call =>
       call.sql.includes('task_runtime_facts') && call.sql.includes('capacity_wait_phase = NULL'))
     expect(waitClear?.params).toContain(PLAN_REVIEW_CAPACITY_WAIT_REASON)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// (2c) external_id não-numérico — resolução string→id numérico (pós-deploy)
+// ---------------------------------------------------------------------------
+
+describe('external_id não-numérico — resolução tarefa_id para lease e capacity_wait', () => {
+  it('resolve external_id string → grava lease phase=plan_review + persiste/limpa wait com id numérico sem erro de NaN', async () => {
+    let callsCount = 0
+    const db = makeDb({
+      chain: [{ model: 'm1', provider: 'vllm' }],
+      limits: { vllm: { ...REVIEW_LIMIT_ONE } },
+      reviewCount: () => (++callsCount === 1 ? 1 : 0),
+      taskIds: { 'task-p19-1448': 1448 },
+    })
+    const { consoleApi, createSession } = makeConsole()
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const runner = new PlanReviewRunner({
+        consoleApi,
+        db: db as never,
+        promptResolver: makePrompt(),
+        capacityPort: capacityPort(db),
+        config: { ...fastConfig, attemptsPerModel: 1, capacityWaitCeilingMs: 5_000, capacityRetryIntervalMs: 10 },
+      })
+
+      const outcome = await runner.run({ ...baseInput, taskId: 'task-p19-1448' })
+
+      expect(outcome.status).toBe('revised')
+      expect(createSession).toHaveBeenCalledTimes(1)
+
+      const leaseInsert = db.calls.find(call =>
+        call.sql.includes('INSERT INTO motor_active_executions') && call.sql.includes("'plan_review'"))
+      expect(leaseInsert).toBeDefined()
+      expect(leaseInsert?.params[1]).toBe(1448)
+
+      const waitPersist = db.calls.find(call =>
+        call.sql.includes('task_runtime_facts') && call.sql.includes("capacity_wait_phase = 'plan_review'"))
+      expect(waitPersist).toBeDefined()
+      expect(waitPersist?.params).toContain(1448)
+
+      const waitClear = db.calls.find(call =>
+        call.sql.includes('task_runtime_facts') && call.sql.includes('capacity_wait_phase = NULL'))
+      expect(waitClear).toBeDefined()
+      expect(waitClear?.params).toContain(1448)
+
+      const leaseFailedWarn = warnSpy.mock.calls.some(args =>
+        String(args[0] ?? '').includes('plan_review_lease_register_failed'))
+      expect(leaseFailedWarn).toBe(false)
+    } finally {
+      warnSpy.mockRestore()
+    }
+  })
+
+  it('ramo exhausted com external_id não-numérico limpa espera durável (sem capacity_wait órfão)', async () => {
+    const db = makeDb({
+      chain: [{ model: 'm1', provider: 'vllm' }],
+      limits: { vllm: { ...REVIEW_LIMIT_ONE } },
+      reviewCount: () => 1,
+      taskIds: { 'task-p19-1448': 1448 },
+    })
+    const { consoleApi, createSession } = makeConsole()
+    const runner = new PlanReviewRunner({
+      consoleApi,
+      db: db as never,
+      promptResolver: makePrompt(),
+      capacityPort: capacityPort(db),
+      config: { ...fastConfig, attemptsPerModel: 1, capacityWaitCeilingMs: 40, capacityRetryIntervalMs: 10 },
+    })
+
+    const outcome = await runner.run({ ...baseInput, taskId: 'task-p19-1448' })
+
+    expect(outcome.status).toBe('skipped')
+    if (outcome.status === 'skipped') expect(outcome.reason).toBe('capacity_wait')
+    expect(createSession).not.toHaveBeenCalled()
+
+    const lastWaitOp = [...db.calls]
+      .reverse()
+      .find(call => call.sql.includes('task_runtime_facts'))
+    expect(lastWaitOp?.sql).toContain('capacity_wait_phase = NULL')
+    expect(lastWaitOp?.params).toContain(1448)
   })
 })

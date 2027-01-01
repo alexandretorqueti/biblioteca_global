@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { createQueueMessage } from '../src/queue/index.js'
 import { MessageBus } from '../src/bus/MessageBus.js'
 import { TaskCoordinator, type TaskCoordinatorRepository, type TaskSnapshot } from '../src/coordinator/index.js'
+import { PlanReviewRunner } from '../src/review/PlanReviewRunner.js'
 
 const PLAN_OUTCOME = () => ({
   kind: 'plan' as const,
@@ -109,5 +110,62 @@ describe('TaskCoordinator — revisor de plano opcional (task-p2-1398 subtarefa 
 
     expect(run).not.toHaveBeenCalled()
     expect(repository.persistAnalysis).toHaveBeenCalled()
+  })
+
+  it('integração TaskCoordinator → PlanReviewRunner real com external_id não-numérico resolve tarefa_id no lease', async () => {
+    const { repository, runner: analystRunner } = setup(task({ taskId: 'task-p19-1448' }))
+    const eventos: Array<{ evento: string; payload?: Record<string, unknown> | null }> = []
+    const taskEvents = { record: vi.fn(async (_taskId: string, evento: string, _ator?: string, payload?: Record<string, unknown> | null) => { eventos.push({ evento, payload }) }) }
+    const dbCalls: Array<{ sql: string; params: readonly unknown[] }> = []
+    const db = {
+      query: vi.fn(async (sql: string, params: readonly unknown[] = []) => {
+        dbCalls.push({ sql, params })
+        const normalized = sql.replace(/\s+/g, ' ').trim()
+        if (normalized.includes('SELECT id FROM tarefas')) return [[{ id: 1448 }], []]
+        if (normalized.includes('project_model_selection')) return [[{ model: 'm1', provider: 'vllm' }], []]
+        if (normalized.includes('FROM motor_provider_limits')) return [[{ limite_execucao_total: null, limite_analises: null, limite_desenvolvimento: null, limite_revisoes: 1 }], []]
+        if (normalized.includes('AS review_count') || normalized.includes('AS analysis_count')) {
+          return [[{ analysis_count: 0, development_count: 0, monitor_count: 0, review_count: 0 }], []]
+        }
+        if (normalized.includes('AS active_subtasks')) return [[{ active_subtasks: 0, active_reviews: 0 }], []]
+        if (normalized.includes('motor_configuracoes')) return [[], []]
+        return [{ affectedRows: 1, insertId: 1 }, []]
+      }),
+    }
+    const planReviewer = new PlanReviewRunner({
+      consoleApi: {
+        createSession: vi.fn(async input => ({ sessionId: 'sess-1', sessionKey: input.key, agentId: input.agentId })),
+        sendMessage: vi.fn(async () => {}),
+        getSessionStatus: vi.fn(async () => ({
+          isComplete: true,
+          lastResponse: JSON.stringify({
+            subtarefas: [{
+              seq: 1,
+              titulo: 'Subtarefa 1',
+              scope: 'Escopo.',
+              acceptance_criteria: ['OK'],
+              deliverables: ['Entrega'],
+              requirements_covered: ['REQ-1'],
+              depends_on: [],
+              completion_kind: 'code_change',
+            }],
+          }),
+        })),
+      },
+      db: db as never,
+      promptResolver: { resolve: vi.fn(async () => ({ text: 'REVISE', promptId: 1, versionId: 1, executionRowId: 1 })) },
+      capacityPort: { connection: vi.fn(async () => ({ query: db.query, release: vi.fn() }) as never) },
+      config: { pollIntervalMs: 1, timeoutMs: 5_000, attemptsPerModel: 1, capacityWaitCeilingMs: 500, capacityRetryIntervalMs: 10 },
+    })
+
+    const coordinator = new TaskCoordinator(repository, analystRunner as never, new MessageBus(), { taskEvents, planReviewer })
+    await coordinator.handle(createQueueMessage({ type: 'TASK_RESUME_REQUESTED', taskId: 'task-p19-1448', executionId: 'source-exec', payload: {} }))
+
+    const leaseInsert = dbCalls.find(call =>
+      call.sql.includes('INSERT INTO motor_active_executions') && call.sql.includes("'plan_review'"))
+    expect(leaseInsert).toBeDefined()
+    expect(leaseInsert?.params[1]).toBe(1448)
+    expect(eventos.some(e => e.evento === 'plan_review_completed')).toBe(true)
+    expect(repository.persistAnalysis).toHaveBeenCalledWith('task-p19-1448', expect.any(String), expect.objectContaining({ kind: 'plan' }))
   })
 })
