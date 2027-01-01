@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import type { Connection, Pool, RowDataPacket } from 'mysql2/promise'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { applyScratchSchema, createScratchDatabase, createScratchPool, dropScratchDatabase, resolveMotorMySqlEnv } from './mysql-regression-support.js'
+import { applyScratchDdlIdempotent, applyScratchSchema, createScratchDatabase, createScratchPool, dropScratchDatabase, resolveMotorMySqlEnv, REALTIME_PROJECTION_SCRATCH_DDL } from './mysql-regression-support.js'
 import { MAX_LINE_ATTEMPTS_DEFAULT } from '../src/realtime/RealtimeOutboxDispatcher.js'
 
 /**
@@ -78,7 +78,11 @@ describe(`migration ${TAG} — contra MySQL real (suíte de ambiente)`, () => {
     database = created.database
     admin = created.admin
     pool = createScratchPool(env, database)
-    await applyScratchSchema(pool) // realtime_event_outbox vem do MOTOR_SCRATCH_DDL (enum já inclui dead/superseded + next_attempt_at via DDL complementar da base pós-task-p2-1359)
+    await applyScratchSchema(pool)
+    // [monitor-5509] `realtime_event_outbox` (e o ALTER de `next_attempt_at`) NÃO vivem no MOTOR_SCRATCH_DDL —
+    // vivem no REALTIME_PROJECTION_SCRATCH_DDL (mesma disciplina de block-wait-cancel/deploy-realtime-status).
+    // Sem este apply, o seed falha com "Table 'motor_v3_scratchX.realtime_event_outbox' doesn't exist" (gate pre_deploy 4213).
+    await applyScratchDdlIdempotent(pool, [...REALTIME_PROJECTION_SCRATCH_DDL]) // enum já inclui dead/superseded; ALTER next_attempt_at é aditivo e tolerado por idempotência
   })
   afterAll(async () => {
     if (pool) await pool.end().catch(() => undefined)
@@ -128,7 +132,7 @@ describe(`migration ${TAG} — contra MySQL real (suíte de ambiente)`, () => {
     const [promovidas] = await pool!.query<RowDataPacket[]>(
       `SELECT \`next_attempt_at\` AS na, \`last_error\` AS le FROM \`realtime_event_outbox\` WHERE \`event_id\` IN ('evt-failed-alto','evt-failed-exato')`,
     )
-    for (const row of promotivas as RowDataPacket[]) {
+    for (const row of promovidas as RowDataPacket[]) {
       expect(row['na']).toBeNull()                          // fora da seleção por cadência do dispatcher
       expect(String(row['le'] ?? '')).toContain('[remediacao-backlog') // trilha de auditoria visível no próprio registro
     }
