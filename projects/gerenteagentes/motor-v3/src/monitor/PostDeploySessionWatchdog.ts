@@ -1,23 +1,20 @@
 /**
  * PostDeploySessionWatchdog — watchdog de estagnação da sessão pós-deploy.
- * task-p2-1385 subtarefa 2 (portado do commit órfão ad13f97c à arquitetura atual da base).
- * Requisito do usuário (Alexandre): a verificação pós-deploy olha a sessão a cada ~15 minutos;
- * sem avanço/mudança de contexto no período, interrompe a sessão estagnada no Console, limpa o
- * estado e reinicia pelo caminho canônico de resgate.
+ * task-p2-1385, subtarefa 5 ("Melhorias na funcionalidade Verificação pós deploy").
  *
- * Problema coberto: uma verificação pós-deploy pode ficar `running` com lease vivo e a sessão do
- * monitor parada há horas (modelo travado, Gateway sem sinal de run). O gateway NÃO expõe reset/extensão
- * de timeout de sessão (`ConsoleHttpApi`: createSession / sendMessage / describe / abort / archive / history) —
- * o único equivalente operacional é ABORTAR e re-pendear. Este watchdog faz exatamente isso, guiado pela sonda
- * canônica (`postDeploySessionProbe`) e por `progressSignal`/`activity.fingerprint` como evidência de progresso:
+ * Problema coberto: uma verificação pós-deploy pode ficar `running` com lease vivo e a
+ * sessão do monitor parada há horas (modelo travado, Gateway sem sinal de run). O gateway
+ * NÃO expõe reset/extensão de timeout de sessão (`ConsoleHttpApi`: createSession / sendMessage /
+ * describe / abort / archive / history) — o único equivalente operacional é ABORTAR e re-pendear.
+ * Este watchdog faz exatamente isso, guiado pela sonda canônica (`postDeploySessionProbe`) e pelo
+ * `activity.fingerprint` como evidência de progresso:
  *   - fingerprint mudou desde o último ciclo ⇒ progresso: renova heartbeat da verificação;
- *   - fingerprint inalterada por >= N ciclos consecutivos (default 2 ⇒ ~30min no ciclo de 15min) ⇒ restart por
- *     estagnação: abort best-effort + purga de leases órfãs + CAS re-pend com retry_count+1 via primitiva canônica
- *     do verifier (`cremateOrTerminalizeClaim`) + reemissão DEPLOY_BATCH_SUCCEEDED {retry:true} ancorada em
- *     correlation_id determinístico + evento postdeploy_watchdog_stagnant_restart.
- * Regras herdadas da classe R1 (anti-incidente-1137): ambiguidade jamais mata — dead/done/unknown/no-console são
- * no-op (outros mecanismos cuidam); tick nunca lança; guard inFlight coalesce passadas sobrepostas; o watchdog age
- * apenas em estagnação CONFIRMADA por fingerprint — nunca cria segunda sessão sobre uma viva sem prova.
+ *   - fingerprint inalterada por >= N ciclos consecutivos ⇒ restart por estagnação:
+ *     abort + purga de leases órfãs + re-pend CAS com retry_count+1 (primitiva canônica do verifier)
+ *     + reemissão DEPLOY_BATCH_SUCCEEDED {retry:true} ancorada em correlation_id determinístico
+ *     + evento postdeploy_watchdog_stagnant_restart.
+ * Regras herdadas da classe (R1): ambiguidade jamais mata — dead/unknown/no-console são no-op;
+ * tick nunca lança; guard inFlight coalesce passadas sobrepostas.
  */
 
 import type { Pool } from 'mysql2/promise'
@@ -59,8 +56,11 @@ export function postdeployWatchdogCorrelationAnchor(batchId: string): string {
 
 function positiveOr(raw: unknown, fallback: number, floor: number): number {
   const parsed = Number(raw)
-  if (!Number.isFinite(parsed) || parsed < floor) return Math.max(floor, fallback)
-  return Math.trunc(parsed)
+  // Ausente/inválido/não-positivo ⇒ default (fallback) respeitando o piso.
+  if (!Number.isFinite(parsed) || parsed <= 0) return Math.max(floor, fallback)
+  // Configurado válido: usado como-is acima do piso; abaixo do piso ⇒ clampa ao
+  // piso de segurança (60 s) — nunca cai no default e ignora a intenção do env.
+  return Math.max(floor, Math.trunc(parsed))
 }
 
 export class PostDeploySessionWatchdog {
@@ -115,7 +115,7 @@ export class PostDeploySessionWatchdog {
         if (decision.action === 'noop') continue
         if (decision.action === 'progress') {
           // Progresso observado ⇒ renova a janela de heartbeat da verificação running.
-          await this.touchHeartbeatBestEffort(candidate.batchId, candidate.claimExecutionId)
+          await this.touchHeartbeatBestEffort(candidate.batchId)
           continue
         }
         const outcome = await this.verifier.restartStagnatedPostDeployBatch(candidate.batchId, decision)
@@ -141,10 +141,14 @@ export class PostDeploySessionWatchdog {
         GROUP BY pv.batch_id`,
     ) as unknown as [Array<Record<string, unknown>>, unknown]
     if (!Array.isArray(rows)) return []
-    return rows.map(row => ({ batchId: String((row as any).batch_id ?? ''), claimExecutionId: ((row as any).execution_id == null) ? null : String((row as any).execution_id) })).filter(c => c.batchId.length > 0)
+    const mapped = rows.map(row => ({
+      batchId: typeof row.batch_id === 'string' || typeof row.batch_id === 'number' ? String(row.batch_id) : '',
+      claimExecutionId: row.execution_id == null ? null : String(row.execution_id),
+    }))
+    return mapped.filter(c => c.batchId.length > 0)
   }
 
-  private async touchHeartbeatBestEffort(batchId: string, _monitorExecutionId: string | null): Promise<void> {
+  private async touchHeartbeatBestEffort(batchId: string): Promise<void> {
     try {
       // Renova a janela clássica de frescor da verificação running (mesma coluna que o
       // verifier usa em touchVerificationHeartbeat); fire-and-forget — falha nunca derruba o ciclo.

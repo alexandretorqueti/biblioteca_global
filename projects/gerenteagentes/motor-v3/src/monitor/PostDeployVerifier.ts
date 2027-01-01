@@ -38,6 +38,108 @@ import {
   resolveLocalMissionBudgetFloorMs,
   resolveLocalMissionBudgetMs,
 } from '../shared/localMissionBudget.js'
+import { normalizeModelName } from '../shared/modelNameNormalizer.js'
+
+// ─── Hardening pós-deploy (task-p2-1385, subtarefa 5 — incidente batch deploy-9de38e59) ───
+// Helpers PUROS (exportados para teste) derivados da causa-raiz confirmada:
+// (1) sonda com agente errado + 404 = morte falsa; (2) parede sentenciada sem
+// esperar a sessão provar que não está viva E evoluindo; (3) retry de parede
+// concorrente com sessão viva; (4) 125B CPU com orçamento abaixo do necessário.
+
+/**
+ * true quando o modelo pertence à família 125B em CPU (llama.cpp 125b-a6b,
+ * ex.: `llama-cpu-125b/qwen3.8-flash-next`) — execução naturalmente lenta,
+ * exige orçamento mínimo próprio (requisito Alexandre 29/12/2026).
+ */
+export function isSlowCpuMonitorModel(model: unknown): boolean {
+  const raw = String(model ?? '')
+  if (!raw) return false
+  const lower = raw.toLowerCase()
+  if (lower.includes('llama-cpu-125b') || lower.includes('125b-a6b')) return true
+  // Fonte canônica de famílias: modelNameNormalizer (qwen3.8-flash-next = 125b-a6b).
+  return normalizeModelName(raw) === 'qwen3.8-flash-next'
+}
+
+/**
+ * Piso de orçamento da verificação pós-deploy quando a cadeia inclui 125B:
+ * default 3h (10_800_000ms), sobrescrevível via MOTOR_POSTDEPLOY_TIMEOUT_SLOW_FLOOR_MS
+ * ('0' desliga o piso). Retorno 0 quando nenhum modelo da cadeia é 125B.
+ */
+export function resolveSlowModelFloorMs(models: readonly unknown[], env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.MOTOR_POSTDEPLOY_TIMEOUT_SLOW_FLOOR_MS
+  let floor = 10_800_000 // 3h — requisito 29/12/2026 (incidente deploy-9de38e59).
+  if (raw !== undefined && String(raw).trim() !== '') {
+    const parsed = Number(raw)
+    if (Number.isFinite(parsed) && parsed >= 0) floor = Math.trunc(parsed)
+  }
+  if (floor <= 0) return 0
+  return (Array.isArray(models) ? models : []).some(isSlowCpuMonitorModel) ? floor : 0
+}
+
+/** Desfecho da espera ativa pré-parede (ver waitForSessionEvolution). */
+export type SessionEvolutionWaitOutcome =
+  | 'no_session'      // sem sessionKey — nada a esperar
+  | 'evolving'        // sessão viva COM progresso (fingerprint mudou) — parede retida
+  | 'alive_stagnant'  // sessão viva mas sem sinal novo dentro da janela — parede retida (R1: ambiguidade jamais mata)
+  | 'done'            // sessão terminal COM resposta — resgatar veredito, parede retida
+  | 'dead'            // morte confirmada — parede pode ser sentenciada
+  | 'unknown'         // sem evidência na janela — parede pode ser sentenciada (comportamento histórico)
+
+export interface WaitForSessionEvolutionOptions {
+  /** Sonda injetada (mesma assinatura de uso do verifier); retorna null quando indisponível. */
+  probe: (sessionKey: string, agentId: string) => Promise<PostDeploySessionProbeResult | null>
+  /** Intervalo entre sondas; default 60_000ms. */
+  pollMs?: number
+  /** Janela total da espera; default 300_000ms (5min). */
+  maxWaitMs?: number
+  now?: () => number
+  sleep?: (ms: number) => Promise<void>
+}
+
+/**
+ * Espera ATIVA de "viva e evoluindo" antes de sentenciar parede física
+ * (task-p2-1385 subtarefa 5, requisito 2). Sondagem periódica da sessão do
+ * monitor: fingerprint do describe mudou entre sondas ⇒ progresso real
+ * (`evolving`); terminal com resposta ⇒ `done`; 404/terminal sem resposta ⇒
+ * `dead`; viva sem sinal novo até o fim da janela ⇒ `alive_stagnant`. Pura e
+ * determinística por injeção (probe/now/sleep) — testável sem Gateway.
+ */
+export async function waitForSessionEvolution(
+  sessionKey: string,
+  agentId: string,
+  options: WaitForSessionEvolutionOptions,
+): Promise<{ outcome: SessionEvolutionWaitOutcome; last: PostDeploySessionProbeResult | null }> {
+  const key = String(sessionKey ?? '').trim()
+  if (!key) return { outcome: 'no_session', last: null }
+  const pollMs = Math.max(1_000, Math.trunc(options.pollMs ?? 60_000))
+  const maxWaitMs = Math.max(pollMs, Math.trunc(options.maxWaitMs ?? 300_000))
+  const now = options.now ?? (() => Date.now())
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)))
+  const startedAt = now()
+  let lastFingerprint: string | null = null
+  let sawAlive = false
+  let last: PostDeploySessionProbeResult | null
+  for (;;) {
+    try {
+      last = await options.probe(key, agentId)
+    } catch {
+      last = null // erro extremo de sonda — segue a janela; ausência de evidência não mata
+    }
+    const status = last?.status
+    if (status === 'dead') return { outcome: 'dead', last }
+    if (status === 'done') return { outcome: 'done', last }
+    if (status === 'alive') {
+      sawAlive = true
+      const fp = typeof last?.activityFingerprint === 'string' && last.activityFingerprint.length > 0 ? last.activityFingerprint : null
+      if (fp !== null && lastFingerprint !== null && fp !== lastFingerprint) return { outcome: 'evolving', last }
+      if (fp !== null) lastFingerprint = fp
+    }
+    if (now() - startedAt >= maxWaitMs) {
+      return { outcome: sawAlive ? 'alive_stagnant' : 'unknown', last }
+    }
+    await sleep(Math.min(pollMs, maxWaitMs - (now() - startedAt)))
+  }
+}
 
 /**
  * Nome da fila DEDICADA do pós-deploy (tarefa monitor-posdeploy-leitura,
@@ -1181,7 +1283,7 @@ export class PostDeployVerifier {
    * construído com esse teto (start.ts), então um projeto configurado com
    * timeout maior que 900s não é cortado pelos 900s fixos.
    */
-  private async resolveEffectiveTimeoutMs(projectSlug: string, provider?: string | null): Promise<number> {
+  private async resolveEffectiveTimeoutMs(projectSlug: string, provider?: string | null, slowModelFloorMs = 0): Promise<number> {
     let configured: number | null = null
     try {
       const [rows] = await this.pool.query<Array<RowDataPacket & { postdeploy_timeout_ms: number | string | null }>>(
@@ -1218,7 +1320,11 @@ export class PostDeployVerifier {
         console.warn('[PostDeployVerifier]', warnMessage, JSON.stringify({ projectSlug, provider: provider ?? null, configuredMs: clamped, floorMs: this.localMissionFloorMs }))
       },
     })
-    return resolution.budgetMs ?? clamped
+    const effective = resolution.budgetMs ?? clamped
+    // Piso 125B (task-p2-1385 subtarefa 5): o piso VENCE o teto genérico —
+    // execução lenta legítima nunca é cortada pelo teto de 2h quando a cadeia
+    // usa 125B em CPU (requisito Alexandre 29/12/2026: orçamento ≥ 3h).
+    return slowModelFloorMs > effective ? slowModelFloorMs : effective
   }
 
   /** O pool expõe o caminho canônico por outbox (motor_outbox)? */
@@ -2182,7 +2288,13 @@ export class PostDeployVerifier {
     // ao teto. Usado no lease (expires_at = efetivo + 5min) e no deadlineAt do
     // executeTask — o teto do launcher (start.ts) é o mesmo, então o deadline
     // por projeto não é cortado pelos 900s fixos.
-    const timeoutEfetivoMs = await this.resolveEffectiveTimeoutMs(tasks[0]!.project_slug, provider)
+    // task-p2-1385 subtarefa 5 (incidente deploy-9de38e59): a família 125B em
+    // CPU (qwen3.8-flash-next / llama-cpu-125b) roda naturalmente lenta — quando
+    // a cadeia inclui um desses modelos, o orçamento efetivo tem PISO de 3h
+    // (acima do teto genérico de 2h), para o watchdog de stall do Gateway não
+    // cortar execução legítima com a parede run_timeout de ~3h.
+    const slowFloorMs = resolveSlowModelFloorMs(models)
+    const timeoutEfetivoMs = await this.resolveEffectiveTimeoutMs(tasks[0]!.project_slug, provider, slowFloorMs)
     // Registro da execução + guarda da lane PRÓPRIA (subtarefa 3). Recusado
     // por lane cheia na corrida (outra auditoria ocupou a vaga após o claim):
     // desfaz o claim pending atomicamente e reemite com delay — nenhum
@@ -2474,6 +2586,27 @@ export class PostDeployVerifier {
             await this.logOperation(batchId, 'failed', 'failed', message, { reasonCode: 'postdeploy_wall_exhausted', signature, budgetExtends })
             return
           }
+          // task-p2-1385 subtarefa 5 (requisito 2, commit ad13f97c — conformação
+          // à base atual): espera ATIVA de "viva e evoluindo" antes da parede.
+          // Parede é sentença sobre o RUN, não sobre a SESSÃO: onde a sondagem
+          // imediata (R1) NÃO trouxe evidência conclusiva (sem snapshot ou
+          // unknown) e há Console consultável, a sessão ganha uma janela ativa
+          // para provar vida/progresso antes de qualquer sentença — viva e
+          // evoluindo (ou terminal com veredito) ⇒ parede RETIDA; dead/unknown
+          // após a janela ⇒ sentença histórica com trilha. Contratos R1/R3 da
+          // base (alive+progresso ⇒ extensão; alive sem progresso ⇒ histórico;
+          // teto esgotado ⇒ bloqueio honesto) permanecem a fonte intocada.
+          let wallHold: { hold: boolean; sessionKey: string; agentId: string; outcome?: SessionEvolutionWaitOutcome } | null = null
+          if (this.rescueConsoleApi && (wallProbe === null || wallProbe.probeResult.status === 'unknown')) {
+            wallHold = await this.holdWallIfSessionAlive(batchId, String(tasks[0]?.task_id ?? ''))
+            if (wallHold.hold) {
+              await this.logOperation(batchId, 'completed', 'succeeded', message, {
+                reasonCode: 'postdeploy_wall_withheld_session_alive',
+                result: { signature, outcome: wallHold.outcome ?? null },
+              })
+              return
+            }
+          }
           await this.safeRecord(batchId, 'postdeploy_physical_wall', wallEvidence)
           try {
             await this.notifier.notify({
@@ -2485,6 +2618,28 @@ export class PostDeployVerifier {
             console.warn('[PostDeployVerifier] falha ao alertar parede física (fail-open):', notifyError instanceof Error ? notifyError.message : String(notifyError))
           }
           if (retryCount < this.maxRetries) {
+            // Guard de corrida (task-p2-1385 subtarefa 5, requisito 3, commit
+            // ad13f97c): após a espera ativa, se a sessão reviveu entre a janela
+            // e a reemissão, REAPROVEITAR a sessão viva — nunca reemitir retry
+            // que abriria segunda sessão por cima dela. A linha segue 'running';
+            // a adoção pelas varreduras + watchdog de estagnação convergem.
+            if (wallHold && wallHold.sessionKey) {
+              const reprobe = await this.sessionProbeFor()
+                .probe({ sessionId: '', sessionKey: wallHold.sessionKey, agentId: wallHold.agentId })
+                .catch(() => null)
+              if (reprobe?.status === 'alive') {
+                await this.safeRecord(batchId, 'postdeploy_wall_retry_reuses_live_session', {
+                  batchId,
+                  sessionKey: wallHold.sessionKey,
+                  motivo: 'sessao_viva_no_momento_do_retry',
+                })
+                await this.logOperation(batchId, 'completed', 'succeeded', message, {
+                  reasonCode: 'postdeploy_wall_retry_reuses_live_session',
+                  result: { signature },
+                })
+                return
+              }
+            }
             // Retry técnico dentro do maxRetries (mesmo destino de retry do
             // caminho INCONCLUSIVO): reagenda a missão pelo outbox da fila
             // dedicada; nenhum veredito do modelo é aplicado.
@@ -3305,11 +3460,27 @@ export class PostDeployVerifier {
    * chave e no fallback canônico — exatamente o comportamento histórico desses pontos.
    */
   private async resolveProbeAgentId(sessionKey: string, batchId: string): Promise<string> {
+    return (await this.resolveProbeAgentWithTrust(sessionKey, batchId)).agentId
+  }
+
+  /**
+   * Unificação R4 (base, precedência da chave) × task-p2-1385 subtarefa 5 (indicação
+   * de confiança): `trusted=true` quando o agente veio DA CHAVE (`agent:<id>:…`) ou do
+   * registro da tarefa; `false` apenas no fallback 'biblioteca-global' — 404 sob agente
+   * não-confiável não é morte (incidente deploy-9de38e59).
+   */
+  private async resolveProbeAgentWithTrust(sessionKey: string, batchId: string): Promise<{ agentId: string; trusted: boolean }> {
+    const raw = String(sessionKey ?? '').trim()
+    if (raw.startsWith('agent:') && String(raw.split(':')[1] ?? '').trim().length > 0) {
+      return { agentId: resolveAgentIdFromSessionKey(raw), trusted: true }
+    }
     try {
       const tasks = await this.loadBatchTasks(batchId)
-      return resolveAgentIdFromSessionKey(sessionKey, (tasks[0]?.agent_id || '').trim() || null)
+      const fromTask = String(tasks[0]?.agent_id ?? '').trim()
+      if (fromTask) return { agentId: resolveAgentIdFromSessionKey(raw, fromTask), trusted: true }
+      return { agentId: resolveAgentIdFromSessionKey(raw), trusted: false }
     } catch {
-      return resolveAgentIdFromSessionKey(sessionKey)
+      return { agentId: resolveAgentIdFromSessionKey(raw), trusted: false }
     }
   }
 
@@ -3349,19 +3520,32 @@ export class PostDeployVerifier {
         const sessionKey = String(row.session_key ?? '').trim()
         if (!sessionKey) continue
 
-        // R4: precedência canônica — agente REAL da chave (`agent:<id>:…`) vence o registro da tarefa;
-        // tasks[0].agent_id e 'biblioteca-global' só como fallback (chave sem prefixo agent:).
-        const agentId = await this.resolveProbeAgentId(sessionKey, batchId)
+        // R4 + confiança (task-p2-1385 subtarefa 5): agente REAL da chave vence o registro
+        // da tarefa; 404 sob agente NÃO-confiável (fallback puro) não é morte.
+        const probeAgent = await this.resolveProbeAgentWithTrust(sessionKey, batchId)
+        const agentId = probeAgent.agentId
 
         // O predicado determinístico é o describe: só o 404 CANÔNICO
         // (`Console HTTP 404: …`, ConsoleHttpApi.request) prova que a sessão
-        // não existe. Sessão viva ou erro incerto ⇒ nunca crema.
+        // não existe — E apenas quando o agente usado é confiável. Sessão viva
+        // ou erro incerto ⇒ nunca crema.
         try {
           await this.rescueConsoleApi.getSessionStatus({ sessionId: '', sessionKey, agentId })
           continue
         } catch (error) {
           if (!isSessionNotFoundError(error)) {
             console.warn(`[PostDeployVerifier] Claim-cremação — describe incerto p/ batch ${batchId} (fallback: janela longa + lease):`, error instanceof Error ? error.message : String(error))
+            continue
+          }
+          if (!probeAgent.trusted) {
+            // 404 sob agente não-confiável: ausência de evidência sob agente
+            // errado — NÃO crema; o próximo ciclo re-decide com o agente resolvido.
+            await this.safeRecord(batchId, 'postdeploy_cremation_skipped_untrusted_agent', {
+              batchId,
+              sessionKey,
+              agentId,
+              motivo: 'describe_404_sob_agente_nao_confianca',
+            })
             continue
           }
         }
@@ -5195,11 +5379,17 @@ export class PostDeployVerifier {
         const leaseExpired = Number(row.lease_expired ?? 0) === 1
         try {
           let probeResult: PostDeploySessionProbeResult | null = null
+          // task-p2-1385 subtarefa 5: confiança do agente da sonda — 404 sob
+          // agente NÃO-confiável não é morte (incidente deploy-9de38e59: sweeper
+          // descreveu com fallback 'biblioteca-global' sessão viva em
+          // 'programador-senior' → postdeploy_session_died falso).
+          let agentTrusted = true // sem sondagem ⇒ nenhuma sentença de morte por 404
           if (sessionKey && this.rescueConsoleApi) {
-            // R4: precedência canônica — agente REAL da chave vence o registro da tarefa;
-            // tasks[0].agent_id e 'biblioteca-global' só como fallback (chave sem prefixo agent:).
-            const agentId = await this.resolveProbeAgentId(sessionKey, batchId)
-            probeResult = await this.sessionProbeFor().probe({ sessionId: '', sessionKey, agentId })
+            // R4 + confiança: agente REAL da chave vence o registro da tarefa; 404 sob
+            // agente NÃO-confiável não é morte (incidente deploy-9de38e59).
+            const probeAgent = await this.resolveProbeAgentWithTrust(sessionKey, batchId)
+            agentTrusted = probeAgent.trusted
+            probeResult = await this.sessionProbeFor().probe({ sessionId: '', sessionKey, agentId: probeAgent.agentId })
             summary.probed += 1
           }
 
@@ -5231,6 +5421,22 @@ export class PostDeployVerifier {
             } catch (err) {
               console.error(`[PostDeployVerifier] Falha ao resgatar veredito do dono anterior ${executionId}:`, err instanceof Error ? err.message : String(err))
             }
+          }
+
+          // 404 sob agente não-confiável é rebaixado a ausência de evidência (R1):
+          // a lease NÃO é liberada como morte; o próximo ciclo re-decide com o
+          // agente resolvido. Evento auditado para visibilidade da classe.
+          if (PostDeployVerifier.isUntrusted404Death(probeResult, agentTrusted)) {
+            if (batchId) {
+              await this.safeRecord(batchId, 'postdeploy_probe_404_untrusted_agent', {
+                batchId,
+                executionId,
+                sessionKey,
+                motivo: 'sonda_404_sob_agente_nao_confianca',
+              })
+            }
+            summary.kept += 1
+            continue
           }
 
           // (b)/(c): dead sem veredito fecha com bloqueio honesto; done libera
@@ -5285,6 +5491,93 @@ export class PostDeployVerifier {
       this.sessionProbe = createPostDeploySessionProbe({ consoleApi: this.rescueConsoleApi, logger: console })
     }
     return this.sessionProbe
+  }
+
+  /**
+   * Resolve o agente da sonda pós-deploy COM indicação de confiança
+   * (task-p2-1385 subtarefa 5 — causa-raiz do incidente deploy-9de38e59):
+   * a sonda do sweeper descreveu a sessão com o agente fallback
+   * 'biblioteca-global' enquanto a sessão do monitor vivia em
+   * 'programador-senior' → 404 FALSO → sentença postdeploy_session_died.
+   * Regra derivada: `trusted=false` (fallback por falha de carga ou agente
+   * ausente na tarefa) ⇒ um 404 do describe NÃO é morte — é ausência de
+   * evidência sob agente não-confiável (R1: ambiguidade jamais mata). O
+   * próximo ciclo re-decide com o agente resolvido; nenhuma cremação/zumbificação
+   * pode nascer de um describe feito sob agente não-confiável.
+   */
+  private async resolveProbeAgent(batchId: string): Promise<{ agentId: string; trusted: boolean }> {
+    const fallback = 'biblioteca-global'
+    const key = String(batchId ?? '').trim()
+    if (!key) return { agentId: fallback, trusted: false }
+    try {
+      const tasks = await this.loadBatchTasks(key)
+      const agentId = String(tasks[0]?.agent_id ?? '').trim()
+      return agentId ? { agentId, trusted: true } : { agentId: fallback, trusted: false }
+    } catch {
+      return { agentId: fallback, trusted: false }
+    }
+  }
+
+  /** true quando um `dead` vindo de 404 sob agente NÃO-confiável deve ser rebaixado a ausência de evidência. */
+  private static isUntrusted404Death(probeResult: PostDeploySessionProbeResult | null, trusted: boolean): boolean {
+    return probeResult?.status === 'dead' && !trusted && probeResult.reason === 'sessao_inexistente_no_gateway_404'
+  }
+
+  /**
+   * Espera ativa pré-parede (task-p2-1385 subtarefa 5, requisitos 2 e 3).
+   * Sondagem periódica da sessão do monitor via waitForSessionEvolution:
+   *  - `done` ⇒ resgata o veredito pelo caminho canônico (rescueVerdictFromProbe)
+   *    e RETÉM a parede (o trabalho já está pronto);
+   *  - `evolving`/`alive_stagnant` ⇒ RETÉM a parede e REAPLOVEITA a sessão viva
+   *    (a linha segue 'running'; adoção pelas varreduras + watchdog convergem);
+   *  - `dead`/`unknown`/`no_session` ⇒ parede sentenciada (comportamento histórico).
+   * Nunca lança (falha da espera ⇒ parede segue o caminho histórico).
+   */
+  private async holdWallIfSessionAlive(
+    batchId: string,
+    primaryTaskId: string,
+  ): Promise<{ hold: boolean; sessionKey: string; agentId: string; outcome?: SessionEvolutionWaitOutcome }> {
+    const empty = { hold: false, sessionKey: '', agentId: 'biblioteca-global' } as const
+    try {
+      const verification = await this.findVerification(batchId)
+      const sessionKey = String(verification?.monitor_session_key ?? verification?.session_key_expected ?? '').trim()
+      if (!sessionKey) return { ...empty }
+      const { agentId } = await this.resolveProbeAgentWithTrust(sessionKey, batchId)
+      const rawPoll = Number(process.env.MOTOR_POSTDEPLOY_WALL_WAIT_POLL_MS || 60_000)
+      const rawMax = Number(process.env.MOTOR_POSTDEPLOY_WALL_WAIT_MS || 300_000)
+      const { outcome } = await waitForSessionEvolution(sessionKey, agentId, {
+        probe: (key, aid) => this.sessionProbeFor().probe({ sessionId: '', sessionKey: key, agentId: aid }),
+        pollMs: Number.isFinite(rawPoll) && rawPoll > 0 ? rawPoll : 60_000,
+        maxWaitMs: Number.isFinite(rawMax) && rawMax > 0 ? rawMax : 300_000,
+      })
+      if (outcome === 'done') {
+        let rescued = false
+        try {
+          rescued = await this.rescueVerdictFromProbe(batchId, primaryTaskId, sessionKey)
+        } catch {
+          rescued = false
+        }
+        await this.safeRecord(batchId, rescued ? 'postdeploy_wall_avoided_verdict_rescued' : 'postdeploy_wall_withheld_session_done', {
+          batchId,
+          sessionKey,
+          outcome,
+          rescued,
+        })
+        return { hold: true, sessionKey, agentId, outcome }
+      }
+      if (outcome === 'evolving' || outcome === 'alive_stagnant') {
+        await this.safeRecord(batchId, 'postdeploy_wall_withheld_session_alive', {
+          batchId,
+          sessionKey,
+          outcome,
+        })
+        return { hold: true, sessionKey, agentId, outcome }
+      }
+      return { hold: false, sessionKey, agentId, outcome }
+    } catch (error) {
+      console.warn(`[PostDeployVerifier] Espera pré-parede falhou p/ batch ${batchId} (parede segue o caminho histórico):`, error instanceof Error ? error.message : String(error))
+      return { ...empty }
+    }
   }
 
   /** Predicate das varreduras de dono morto — o MESNO WHERE candidato (CAS). */
@@ -6100,6 +6393,7 @@ export class PostDeployVerifier {
       return { action: 'noop', reason: `aguardando_threshold(${nextCount}/${this.watchdogStagnantThreshold})` }
     }
 
+    // dead/done/unknown/no-console ⇒ no-op determinístico. Limpa estado para não contaminar um futuro retry do mesmo batch.
     this.watchdogStagnationState.delete(key)
     return { action: 'noop', reason: probeResult ? `status_${probeResult.status}` : 'sonda_nula' }
   }
@@ -6119,6 +6413,7 @@ export class PostDeployVerifier {
     const key = String(batchId ?? '').trim()
     if (!key) return 'skipped'
 
+    // Abort best-effort da sessão estagnada antes de qualquer transição (mesmo contrato do yield).
     try {
       const [rows] = await this.pool.query<Array<RowDataPacket & { session_key: string | null }>>(
         `SELECT COALESCE(NULLIF(monitor_session_key,''), NULLIF(session_key_expected,'')) AS session_key
@@ -6127,27 +6422,27 @@ export class PostDeployVerifier {
         [key],
       )
       const sessionKey = Array.isArray(rows) && rows[0]?.session_key ? String(rows[0].session_key).trim() : ''
+      // task-p2-1385 subtarefa 5: mesma resolução com confiança dos irmãos (regra dos caminhos irmãos).
       const agentId = sessionKey ? await this.resolveProbeAgentId(sessionKey, key) : ''
-      if (sessionKey && typeof (this.rescueConsoleApi as any)?.abortSession === 'function') {
-        await (this.rescueConsoleApi as any).abortSession({ sessionId: '', sessionKey, agentId })
+      // Mesmo padrão tipado do caminho irmão do yield (~L6044): contrato opcional via cast estrutural.
+      const consoleApi = this.rescueConsoleApi as { abortSession?: AnalystConsole['abortSession'] } | null
+      if (sessionKey && consoleApi?.abortSession) {
+        await consoleApi.abortSession({ sessionId: '', sessionKey, agentId })
       }
     } catch {
       // abort é best-effort; o re-pend acontece mesmo sem ele.
     }
 
+    // 1+2. Purga + CAS cremação/re-pend na primitiva canônica existente.
     await this.purgeStaleMonitorLeases(key)
     const cremationOutcome = await this.cremateOrTerminalizeClaim(key)
-    if (cremationOutcome !== 'cremated') return 'skipped'
+    if (cremationOutcome !== 'cremated') return 'skipped' // terminal/skipped ⇒ outro dono já resolveu ou cota esgotou — nada a fazer aqui.
 
+    // 3. Reemissão outbox ancorada no watchdog + histerese temporal da subtarefa 4.
     const nowMs = Date.now()
     const requeueAtMs = nowMs + this.yieldRequeueDelayMs
     let primaryTaskId = key
-    try {
-      const tasks = await this.loadBatchTasks(key)
-      primaryTaskId = String(tasks[0]?.task_id ?? '').trim() || key
-    } catch {
-      // fallback para key
-    }
+    try { const tasks = await this.loadBatchTasks(key); primaryTaskId = String(tasks[0]?.task_id ?? '').trim() || key } catch { /* fallback para a chave do batch — best-effort */ }
     const retryMessage = createQueueMessage({
       type: 'DEPLOY_BATCH_SUCCEEDED',
       taskId: primaryTaskId,
@@ -6161,8 +6456,10 @@ export class PostDeployVerifier {
       await this.insertRetryOutbox(this.pool, retryMessage, { respectMessageTimestamp: true })
     } catch (error) {
       console.error(`[PostDeployVerifier] Watchdog — falha ao re-enfileirar ${key}:`, error instanceof Error ? error.message : String(error))
+      // Mesmo se a reemissão falhar, o re-pend já ocorreu; não há rollback seguro.
     }
 
+    // 4. Auditoria completa.
     await this.safeRecord(key, 'postdeploy_watchdog_stagnant_restart', {
       batchId: key,
       decisionReason: decision.reason ?? '(sem motivo)',

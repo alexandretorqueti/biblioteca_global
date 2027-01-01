@@ -1534,6 +1534,10 @@ async function start() {
       })
       postDeployYieldReconciler.start()
     }
+    // task-p2-1385 subtarefa 5: watchdog de estagnação da sessão pós-deploy.
+    // Ciclo padrão 900_000ms (env MOTOR_POSTDEPLOY_WATCHDOG_INTERVAL_MS), nunca lança;
+    // progresso por activity.fingerprint ⇒ renova heartbeat; >=N ciclos sem mudança
+    // ⇒ restart por estagnação via primitivas canônicas do verifier (abort+purga+re-pend).
     if (postDeployVerifier && !postDeploySessionWatchdog) {
       postDeploySessionWatchdog = new PostDeploySessionWatchdog(pool, postDeployVerifier)
       postDeploySessionWatchdog.start()
@@ -2549,7 +2553,7 @@ async function stopDurableServices(): Promise<void> {
   projectGenerationWorker?.stop()
   generationClaimReconciler?.stop()
   postDeployYieldReconciler?.stop() // task-p2-1385 subtarefa 4
-  postDeploySessionWatchdog?.stop() // task-p2-1385 subtarefa 2
+  postDeploySessionWatchdog?.stop() // task-p2-1385 subtarefa 5 — watchdog de estagnação pós-deploy
   featureSyncReconciler?.stop()
   ambienteTesteReconciler?.stop()
   reviewOutcomeReconciler?.stop()

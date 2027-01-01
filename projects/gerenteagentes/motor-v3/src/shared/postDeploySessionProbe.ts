@@ -91,13 +91,14 @@ export interface PostDeploySessionProbeResult {
    */
   progressedSinceLastProbe?: boolean
   /**
-   * task-p2-1385 subtarefa 2 (portado do commit órfão ad13f97c): fingerprint da atividade
+   * task-p2-1385 (subtarefa 5 + portado órfão ad13f97c): fingerprint da atividade
    * reportada pelo describe (`activity.fingerprint`) — evidência CRUA de progresso usada pelo
    * PostDeploySessionWatchdog para distinguir "sessão viva E mudando" de "viva mas congelada"
    * entre ciclos. `null` quando o Gateway não trouxe fingerprint comparável ou não há run ativo;
-   * presente apenas em sondagens com describe bem-sucedido e status='alive'.
+   * `undefined` em ramos sem describe comparável; presente apenas em sondagens com describe
+   * bem-sucedido e status='alive'.
    */
-  activityFingerprint?: string | null
+  activityFingerprint?: string | null | undefined
 }
 
 export interface CreatePostDeploySessionProbeOptions {
@@ -251,8 +252,12 @@ export function createPostDeploySessionProbe(options: CreatePostDeploySessionPro
     const progressFields = { progressSignal, progressedSinceLastProbe: progressed, activityFingerprint }
 
     // 1) Run em andamento / lane ocupada ⇒ ALIVE tem precedência absoluta sobre done/dead: nunca liberar a lane por cima de sessão viva (R1 explícito — linha congelada + sessão running = dono morto mas trabalho vivo; renovar/adotar lease). O sinal positivo vence até um `isComplete` obsoleto no mesmo payload.
-    if (runSignalNow) {
-      return { status: 'alive', target, observedAt, reason: 'run_em_andamento_ou_lane_ocupada', ...progressFields }
+    const activeFingerprint = typeof status.activity?.fingerprint === 'string' && status.activity.fingerprint.length > 0
+      ? status.activity.fingerprint
+      : undefined
+    if (runSignalNow || activeFingerprint !== undefined) {
+      // task-p2-1385 subtarefa 5: fingerprint exposto para o watchdog distinguir progresso real de run congelado.
+      return { status: 'alive', target, observedAt, reason: 'run_em_andamento_ou_lane_ocupada', ...progressFields, ...(activeFingerprint !== undefined ? { activityFingerprint: activeFingerprint } : {}) }
     }
 
     const terminal = status.isComplete === true || status.isFailed === true
