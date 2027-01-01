@@ -3018,7 +3018,7 @@ export class PostDeployVerifier {
         continue
       }
 
-      // Cria tarefa de correção (pausada)
+      // Cria tarefa de correção (despausada, auto_start=1 — padrão anti-incidente-1247)
       const correctionTaskId = await this.createCorrectionTask(
         task,
         finding,
@@ -3077,8 +3077,14 @@ export class PostDeployVerifier {
         batchId,
       })
 
-      // Insere tarefa pausada. `tarefas` NÃO tem coluna `status` física —
+      // Insere tarefa DESPAUSADA com auto_start=1 (espelho DeployRepository
+      // deployfix-, 2026-12-09). `tarefas` NÃO tem coluna `status` física —
       // status é derivado (DerivedTaskStatusResolver); tarefa nova ⇒ 'planned'.
+      // Nascer pausada (paused_at=NOW()) fazia o TASK_RESUME_REQUESTED publicado
+      // na mesma transação ser rejeitado pelo coordenador (task_paused) e a
+      // correção morrer em silêncio — padrão anti-incidente-1247: o resume agora
+      // casa porque a tarefa já nasce apta a executar e o auto_start=1 libera o
+      // intake automático sem esperar comando humano.
       //
       // Relação estruturada origem→corretiva (tarefa revisão-da-incongruente,
       // migration 0149): `correcao_origem_tarefa_id` é gravada na MESMA
@@ -3087,9 +3093,9 @@ export class PostDeployVerifier {
       // ela é o `originTask` e a terceira tarefa C nasce apontando para B.
       const [result] = await connection.query<ResultSetHeader>(
         `INSERT INTO tarefas
-           (external_id, projeto_id, titulo, descricao, tipo, correcao_origem_tarefa_id, paused_at, created_at, updated_at)
+           (external_id, projeto_id, titulo, descricao, tipo, correcao_origem_tarefa_id, auto_start, paused_at, created_at, updated_at)
          VALUES
-           (?, ?, ?, ?, 'desenvolvimento', ?, NOW(), NOW(), NOW())`,
+           (?, ?, ?, ?, 'desenvolvimento', ?, 1, NULL, NOW(), NOW())`,
         [
           externalId,
           originTask.projeto_id,
