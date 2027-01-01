@@ -207,7 +207,13 @@ describe('batchSelect contra MySQL real — regressão da ambiguidade de `status
 })
 
 describe('cenário do incidente contra MySQL real — batch running + status remoto success + callback perdido recuperado em ≤1 ciclo', () => {
-  const batchId = 'deploy-regressao-1549'
+  // Unicidade por execução (baseline-fix postdeploy, 2027-01-01): /tmp é compartilhado
+  // entre gates concorrentes no mesmo container. Com batchId fixo, o afterAll de um
+  // run que termina primeiro unlinkava o marcador de status do run ainda vivo —
+  // status() lia 'absent'+sem-status, o reconcile reagendava em vez de finalizar e o
+  // batch ficava 'running' ("expected 'running' to be 'succeeded'"). O sufixo
+  // pid+nonce mantém o mesmo formato de caminho aceito pelo validador de produção.
+  const batchId = `deploy-regressao-1549-${process.pid}-${Math.random().toString(36).slice(2, 8)}`
   const statusPath = `/tmp/biblioteca-global-${batchId}.status`
   const externalTaskId = 'task-regressao-incidente-1549'
 

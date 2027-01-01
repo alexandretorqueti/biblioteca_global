@@ -57,11 +57,11 @@ O revisor devolve o plano COMPLETO no mesmo schema recebido (§3). Antes de qual
 
 ### 2.4 Materialização condicionada ao parecer
 
-- `materializeDraftForExecution()` (`MySqlTaskCoordinatorRepository.ts`, extração 1:1 do bloco plan que existia no antigo caminho): mesma ordem de escrita/mesmos eventos da pré-funcionalidade (INSERTs de subtarefas pending + completion_kind_inferred + UPDATE depends_on + tarefas.plan_coverage + realtime subtask.created ×N), mais: vínculo `subtarefas.task_plan_review_id` (§5, migration 0161), `UPDATE task_plan_reviews SET materializado_em=NOW(), consumido_em=NOW() WHERE id=? AND materializado_em IS NULL`, chat por veredito (§6) e fato canônico em `tarefa_eventos` projetado como history.entry.created.
+- `materializeDraftForExecution()` (`MySqlTaskCoordinatorRepository.ts`, extração 1:1 do bloco plan que existia no antigo caminho): mesma ordem de escrita/mesmos eventos da pré-funcionalidade (INSERTs de subtarefas pending + completion_kind_inferred + UPDATE depends_on + tarefas.plan_coverage + realtime subtask.created ×N), mais: vínculo `subtarefas.task_plan_review_id` (§5, migration 0159), `UPDATE task_plan_reviews SET materializado_em=NOW(), consumido_em=NOW() WHERE id=? AND materializado_em IS NULL`, chat por veredito (§6) e fato canônico em `tarefa_eventos` projetado como history.entry.created.
 - **Idempotência**: UNIQUE (`tarefa_id`,`analysis_execution_id`) na linha do draft; replay/retentativa com o mesmo analysis_execution_id reaproveita o draft (`plan_draft_reused`) e não abre segunda revisão quando o parecer já está PERSISTIDO ou a linha já foi materializada (`readPlanReviewDraftState`; evento `plan_review_reused`). Draft SEM parecer (crash antes/durante a primeira revisão) ainda é revisado normalmente — é a primeira revisão, não repetição.
 - A virada para `ready` só acontece depois da materialização; falha na materialização ⇒ draft permanece não-materializado (rollback total da transação do repositório) e a análise nunca se perde.
 
-## 3. Contrato JSON do plano (migration 0161)
+## 3. Contrato JSON do plano (migration 0155)
 
 Publicado como versão 1 do contrato `analista.revisao_plano` em `prompts_contratos_versoes.schema_json`. Campos obrigatórios na raiz: `subtarefas`, `requirements`, `coverage`, `estrategia`, `resumo_alteracoes`.
 
@@ -154,10 +154,10 @@ Checklist dos critérios cobertos POR ESTA SPEC:
 | --- | --- |
 | Prompt em banco sem fallback + auditoria prompts_execucoes | §2.1; testes `plan-review-prompt-resolver.test.ts`, suíte MySQL da feat |
 | Cadeia MONITOR sem hardcode/exclusão do planejador | §2.2; `test/plan-review-runner-chain.test.ts` |
-| Contrato JSON 0161 validado antes de materializar (§3/§4) | §2.3; `test/plan-review-response.test.ts`, `test/plan-review-validation-invariants.test.ts` |
-| capacity_wait durável phase plan_review × fail-open sem promover modelo em parede (§4) | §4; migrations 0161; `test/plan-review-runner-capacity.test.ts`, `test/plan-review-runner-failopen.test.ts`, `test/plan-review-capacity-lease-mysql-regression.test.ts` |
+| Contrato JSON 0155 validado antes de materializar (§3/§4) | §2.3; `test/plan-review-response.test.ts`, `test/plan-review-validation-invariants.test.ts` |
+| capacity_wait durável phase plan_review × fail-open sem promover modelo em parede (§4) | §4; migration 0157; `test/plan-review-runner-capacity.test.ts`, `test/plan-review-runner-failopen.test.ts`, `test/plan-review-capacity-lease-mysql-regression.test.ts` |
 | Cota limite_revisoes bucket review+plan_review (§5) | §5; contagem ProviderCapacity L219–243; mesmos testes acima |
-| Auditoria/diff/chat/métricas (§6) | §6; migrations 0160–0160, endpoint calibração-plano + specs dedicadas (`calibracao-revisao-plano.spec.ts`) |
+| Auditoria/diff/chat/métricas (§6) | §6; migrations 0158/0160, endpoint calibração-plano + specs dedicadas (`calibracao-revisao-plano.spec.ts`) |
 | Flag on/off com zero impacto comprovado quando OFF (§7) | §7; migration 0161 + três suítes da feat (off-zero-impact, persist-direct, flag-migration) |
 
 ### 8.1 Aceite final — checklist versionado (subtarefa 5 · subtask 2521)
