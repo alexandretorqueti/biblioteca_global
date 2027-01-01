@@ -49,8 +49,33 @@ export interface RealtimeOutboxDispatcherConfig {
   transientBackoffBaseMs?: number
   /** Teto do backoff exponencial (default 30s). */
   transientBackoffMaxMs?: number
+  /** Teto de tentativas antes de transicionar a linha para 'dead' (default env MOTOR_OUTBOX_MAX_ATTEMPTS ou 10). */
+  maxAttempts?: number
+  /** Atraso base do backoff exponencial entre retries de linhas 'failed' (default 1s). */
+  retryBackoffBaseMs?: number
+  /** Teto do backoff exponencial entre retries de linhas 'failed' (default 5min). */
+  retryBackoffMaxMs?: number
   /** Relógio injetável (testes observam o backoff sem timers reais). */
   now?: () => number
+}
+
+/**
+ * Calcula o atraso de backoff exponencial para uma linha 'failed' do outbox.
+ * Usa `attempts` pós-incremento (1 => base, 2 => 2*base, 3 => 4*base, ...),
+ * limitado a `maxMs`. O expoente é truncado para evitar overflow com valores
+ * históricos extremos (ex.: 654.298 attempts).
+ */
+export function computeOutboxBackoffMs(attempts: number, baseMs: number, maxMs: number): number {
+  const safeBase = Math.max(0, baseMs)
+  const safeMax = Math.max(safeBase, maxMs)
+  const exp = Math.min(30, Math.max(0, Math.floor(attempts) - 1))
+  return Math.min(safeMax, safeBase * Math.pow(2, exp))
+}
+
+function parsePositiveIntEnv(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback
+  const parsed = Number.parseInt(raw, 10)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
 }
 
 /**
@@ -156,12 +181,21 @@ export class RealtimeOutboxDispatcher {
   private pendingDiagnosticsInsert: SnapshotPendente | null = null
   private readonly backoffBaseMs: number
   private readonly backoffMaxMs: number
+  private readonly maxAttempts: number
+  private readonly retryBackoffBaseMs: number
+  private readonly retryBackoffMaxMs: number
   private readonly now: () => number
 
   constructor(private readonly pool: Pool, private readonly config: RealtimeOutboxDispatcherConfig = {}) {
     this.fetchImpl = config.fetchImpl ?? fetch
     this.backoffBaseMs = Math.max(0, config.transientBackoffBaseMs ?? 1_000)
     this.backoffMaxMs = Math.max(this.backoffBaseMs, config.transientBackoffMaxMs ?? 30_000)
+    this.maxAttempts = Math.max(
+      1,
+      Math.floor(config.maxAttempts ?? parsePositiveIntEnv(process.env.MOTOR_OUTBOX_MAX_ATTEMPTS, 10)),
+    )
+    this.retryBackoffBaseMs = Math.max(0, config.retryBackoffBaseMs ?? 1_000)
+    this.retryBackoffMaxMs = Math.max(this.retryBackoffBaseMs, config.retryBackoffMaxMs ?? 300_000)
     this.now = config.now ?? (() => Date.now())
   }
 
@@ -205,6 +239,7 @@ export class RealtimeOutboxDispatcher {
                   o.previous_status, o.status, o.payload, o.per_task_seq, o.attempts, o.created_at
              FROM realtime_event_outbox o
             WHERE o.delivery_status IN ('pending', 'failed')
+              AND (o.next_attempt_at IS NULL OR o.next_attempt_at <= ?)
               AND (o.task_id = 0 OR NOT EXISTS (
                 SELECT 1 FROM realtime_event_outbox earlier
                  WHERE earlier.task_id = o.task_id
@@ -213,6 +248,7 @@ export class RealtimeOutboxDispatcher {
               ))
             ORDER BY o.task_id ASC, o.per_task_seq ASC
             LIMIT 100`,
+          [new Date(this.now())],
         )
       } catch (error) {
         // O requeue em memória permanece intacto para o próximo ciclo.
@@ -442,20 +478,39 @@ export class RealtimeOutboxDispatcher {
     }
   }
 
-  /** Marca a linha como 'failed' no outbox; se o banco estiver caído, devolve
-   * 'banco' para o flush abortar o ciclo com backoff e requeue. */
+  /** Marca a linha como 'failed' com backoff exponencial, ou 'dead' (dead-letter)
+   * ao atingir `maxAttempts` (env MOTOR_OUTBOX_MAX_ATTEMPTS, default 10). Se o
+   * banco estiver caído, devolve 'banco' para o flush abortar o ciclo com
+   * backoff e requeue. */
   private async marcarLinhaComoFailed(row: OutboxRow, mensagem: string): Promise<ResultadoPublicacao> {
+    const nextAttempts = (Number(row.attempts) || 0) + 1
+    const isDead = nextAttempts >= this.maxAttempts
     try {
-      await this.pool.query(
-        `UPDATE realtime_event_outbox SET delivery_status = 'failed', attempts = attempts + 1, last_error = ? WHERE event_id = ?`,
-        [mensagem, row.event_id],
-      )
+      if (isDead) {
+        await this.pool.query(
+          `UPDATE realtime_event_outbox
+              SET delivery_status = 'dead', attempts = attempts + 1, last_error = ?, next_attempt_at = NULL
+            WHERE event_id = ?`,
+          [mensagem, row.event_id],
+        )
+      } else {
+        const backoffMs = computeOutboxBackoffMs(nextAttempts, this.retryBackoffBaseMs, this.retryBackoffMaxMs)
+        const nextAttemptAt = new Date(this.now() + backoffMs)
+        await this.pool.query(
+          `UPDATE realtime_event_outbox
+              SET delivery_status = 'failed', attempts = attempts + 1, last_error = ?, next_attempt_at = ?
+            WHERE event_id = ?`,
+          [mensagem, nextAttemptAt, row.event_id],
+        )
+      }
     } catch (dbError) {
       return { ok: false, motivo: 'banco', error: dbError, transitorio: isErroTransitorioDeBanco(dbError) }
     }
     this.consecutiveFailures++
     const threshold = this.config.maxAttemptsBeforeAlert ?? 5
-    if (this.consecutiveFailures >= threshold && !this.alertEmitted) {
+    if (isDead) {
+      console.error(`[Motor v3] realtime: evento ${row.event_id} atingiu ${nextAttempts}/${this.maxAttempts} tentativas e foi movido para dead-letter`)
+    } else if (this.consecutiveFailures >= threshold && !this.alertEmitted) {
       console.error('[Motor v3] realtime: falha persistente ao publicar outbox; a mutação foi preservada e será reenviada')
       this.alertEmitted = true
     }
