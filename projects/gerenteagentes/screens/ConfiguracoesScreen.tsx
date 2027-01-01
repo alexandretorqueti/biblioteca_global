@@ -513,10 +513,24 @@ function PlanReviewProjetoPanel(): ReactNode {
     if (!api) return
     setLoadingLista(true); setError(null)
     try {
-      const resposta = await api.http.request<{ items?: ProjetoOpcao[] } | ProjetoOpcao[]>(
-        "GET", "/gerenteagentes/projetos_captados", { query: { pageSize: 500 }, auth: "access" })
-      const lista = Array.isArray(resposta) ? resposta : resposta?.items ?? []
-      setProjetos(lista.filter((p) => typeof p?.slug === "string" && p.slug.trim() !== ""))
+      // O CRUD da plataforma rejeita pageSize > 100 ("Paginação inválida"), então a
+      // lista completa é acumulada página a página (100 por vez) até total ou página curta.
+      const TAMANHO_PAGINA = 100
+      const MAX_PAGINAS = 100 // trava de segurança contra resposta sem total que repita a mesma página
+      const acumulados: ProjetoOpcao[] = []
+      for (let pagina = 1; pagina <= MAX_PAGINAS; pagina++) {
+        const resposta = await api.http.request<{ items?: ProjetoOpcao[]; total?: number } | ProjetoOpcao[]>(
+          "GET", "/gerenteagentes/projetos_captados", { query: { page: pagina, pageSize: TAMANHO_PAGINA }, auth: "access" })
+        const itens = Array.isArray(resposta) ? resposta : resposta?.items ?? []
+        acumulados.push(...itens)
+        // Resposta em array puro = endpoint sem paginação; a lista já veio completa.
+        if (Array.isArray(resposta)) break
+        const total = resposta?.total
+        if (itens.length < TAMANHO_PAGINA) break
+        if (typeof total === "number" && acumulados.length >= total) break
+        if (itens.length === 0) break
+      }
+      setProjetos(acumulados.filter((p) => typeof p?.slug === "string" && p.slug.trim() !== ""))
     } catch (e) { setError(e instanceof Error ? e.message : "Falha ao carregar projetos") }
     finally { setLoadingLista(false) }
   }, [api])
