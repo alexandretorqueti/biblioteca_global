@@ -438,7 +438,9 @@ nenhum INSERT acontece.
 > **Marcador de validação (`VALIDATION_ERROR`):** respostas **400** de validação
 > de entrada (ex.: `managedProjectId` inválido, `funcionalidadeId` inválido,
 > título ausente, tipo fora do enum) retornam o corpo
-> `{ statusCode: 400, code: 'VALIDATION_ERROR', message }` e **não** geram tarefa
+> `{ "code": "VALIDATION_ERROR", "message": <mensagem canônica>, "details"?: ... }`
+> (`ApiError`, `packages/shared/src/entity.ts`; o status HTTP permanece **400** e o
+> corpo **não** contém a propriedade `statusCode`) e **não** geram tarefa
 > de detecção automática de erro. Falhas inesperadas ou de infraestrutura
 > permanecem sem o marcador `VALIDATION_ERROR` e continuam reportáveis pela
 > política central da plataforma (`erroReportavel`,
