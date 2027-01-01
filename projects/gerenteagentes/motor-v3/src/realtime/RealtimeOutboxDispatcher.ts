@@ -244,11 +244,14 @@ export class RealtimeOutboxDispatcher {
                 SELECT 1 FROM realtime_event_outbox earlier
                  WHERE earlier.task_id = o.task_id
                    AND earlier.per_task_seq < o.per_task_seq
-                   AND earlier.delivery_status <> 'published'
+                   AND (
+                     earlier.delivery_status = 'pending'
+                     OR (earlier.delivery_status = 'failed' AND earlier.attempts < ?)
+                   )
               ))
             ORDER BY o.task_id ASC, o.per_task_seq ASC
             LIMIT 100`,
-          [new Date(this.now())],
+          [new Date(this.now()), this.maxAttempts],
         )
       } catch (error) {
         // O requeue em memória permanece intacto para o próximo ciclo.

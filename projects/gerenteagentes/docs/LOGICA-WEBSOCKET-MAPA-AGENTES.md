@@ -207,23 +207,24 @@ Tabela: `migrations/0085_realtime_event_outbox.sql` — UNIQUE em `event_id`, í
 `motor-v3/src/realtime/RealtimeOutboxDispatcher.ts` (162 linhas). Loop de 1s (`intervalMs ?? 1_000`,
 `timer.unref()`), com guarda de reentrância (`flushing`).
 
-**Ordenação por tarefa (head-of-line):** só publica a linha se não houver anterior da mesma tarefa
-não publicada:
+**Ordenação por tarefa (head-of-line):** só publica a linha se não houver anterior da mesma tarefa que AINDA será reenviada (`pending`, ou `failed` com `attempts < MOTOR_OUTBOX_MAX_ATTEMPTS`). Linhas terminais (`dead`) não bloqueiam eventos subsequentes:
 
 ```sql
 SELECT ... FROM realtime_event_outbox o
  WHERE o.delivery_status IN ('pending','failed')
+   AND (o.next_attempt_at IS NULL OR o.next_attempt_at <= ?)
    AND (o.task_id = 0 OR NOT EXISTS (
         SELECT 1 FROM realtime_event_outbox earlier
          WHERE earlier.task_id = o.task_id
            AND earlier.per_task_seq < o.per_task_seq
-           AND earlier.delivery_status <> 'published'))
+           AND (earlier.delivery_status = 'pending'
+             OR (earlier.delivery_status = 'failed' AND earlier.attempts < ?))))
  ORDER BY o.task_id ASC, o.per_task_seq ASC LIMIT 100
 ```
 
-`task_id = 0` é a raia isolada da atividade do motor (seção 5). Um evento falho **bloqueia os
-seguintes da mesma tarefa** até ser entregue — garantia de ordem por tarefa, ao custo de starvation
-se o ingresso estiver fora (alerta persistente após 5 falhas consecutivas).
+(`?` final = teto de tentativas: env `MOTOR_OUTBOX_MAX_ATTEMPTS`, default 10; ver também dead-letter/backoff na seção do dispatcher.)
+
+`task_id = 0` é a raia isolada da atividade do motor (seção 5). Um evento `failed` VIVO **bloqueia os seguintes da mesma tarefa** até ser entregue — garantia de ordem por tarefa, ao custo de starvation se o ingresso estiver fora (alerta persistente após 5 falhas consecutivas); uma linha terminal (`dead`) deixa de bloquear. A seleção considera apenas linhas vivas para fins de bloqueio.
 
 **Entrega** (`publishRow`): POST no ingresso com `idempotency-key: eventId`; sucesso →
 `delivery_status='published', published_at=NOW(), attempts+1`; falha → `'failed', attempts+1, last_error`.

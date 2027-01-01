@@ -25,7 +25,10 @@ function linhaOutbox(eventId: string, perTaskSeq = 1) {
 
 const SELECT = 'FROM realtime_event_outbox o'
 const INSERT = 'INSERT INTO realtime_event_outbox'
-const UPDATE_FAILED = "delivery_status = 'failed'"
+// Token específico do UPDATE que marca failed: o SELECT do anti-join
+// (subtarefa postdeploy-e7252fef) contém `earlier.delivery_status = 'failed'`
+// e não pode ser contado como gravação de falha.
+const UPDATE_FAILED = "SET delivery_status = 'failed'"
 const UPDATE_PUBLISHED = "delivery_status = 'published'"
 
 function chamadasPor(query: ReturnType<typeof vi.fn>, token: string) {

@@ -129,6 +129,9 @@ describe('RealtimeOutboxDispatcher', () => {
     expect(publish).toHaveBeenCalledTimes(2)
     expect(publish.mock.calls[0]?.[0].eventId).toBe('evt-1')
     expect(publish.mock.calls[1]?.[0].eventId).toBe('evt-1')
-    expect(query.mock.calls.filter(call => call[0].includes("delivery_status = 'failed'")).length).toBe(1)
+    // Token específico do UPDATE que marca failed: o SELECT do anti-join
+// (subtarefa postdeploy-e7252fef) contém `earlier.delivery_status = 'failed'`
+// e não pode ser contado como gravação de falha.
+expect(query.mock.calls.filter(call => String(call[0]).includes("SET delivery_status = 'failed'")).length).toBe(1)
   })
 })
