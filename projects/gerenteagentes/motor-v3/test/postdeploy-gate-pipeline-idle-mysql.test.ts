@@ -13,6 +13,7 @@ import { MySqlOperationLogger } from '../src/commands/OperationLogger.js'
 import {
   isMotorIdleQuery as motorIdlePredicateIsMotorIdleQuery,
   postDeployRequiresIdleQuery as sharedPostDeployRequiresIdleQuery,
+  resolvePostDeployGate,
 } from '../src/shared/motorIdlePredicate.js'
 import { createScratchDatabase, createScratchPool, dropScratchDatabase, resolveMotorMySqlEnv, applyScratchSchema, type MotorMySqlEnv } from './mysql-regression-support.js'
 import type { QueueMessage } from '../src/queue/index.js'
@@ -52,7 +53,13 @@ function successMessage(batchId = 'batch-gate-idle'): QueueMessage {
   } as QueueMessage
 }
 
-interface Behavior { requireIdleFlagSqlError?: boolean; predicateSqlError?: boolean }
+interface Behavior {
+  requireIdleFlagSqlError?: boolean
+  /** Valor persistido da flag 'motor.postdeploy.require_idle' no harness (undefined ⇒ ausente ⇒ LIGADO por fail-safe). */
+  requireIdleFlagValue?: string | null
+  predicateSqlError?: boolean
+  pipelineActive?: boolean
+}
 
 /** Roteamento mysql2-like compartilhado pelas queries do harness unitário. */
 function routeQuery(sqlLower: string, behavior: Behavior): unknown {
@@ -62,13 +69,14 @@ function routeQuery(sqlLower: string, behavior: Behavior): unknown {
   // Flag do gate pipeline_idle — comportamento configurável por caso de teste.
   if (sqlLower.includes("'motor.postdeploy.require_idle'")) {
     if (behavior.requireIdleFlagSqlError) throw dbError('Table missing')
+    if (behavior.requireIdleFlagValue !== undefined) return [[{ valor: behavior.requireIdleFlagValue }]]
     return [[]] // ausente ⇒ default LIGADO por fail-safe
   }
 
   // Predicado canônico de ociosidade (fonte única compartilhada com DeployRepository.isMotorIdle).
   if (sqlLower.includes('exists(select 1 from subtarefas')) {
     if (behavior.predicateSqlError) throw dbError('Predicate table missing')
-    return [[{ active: 0 }]] // motor em repouso no harness unitário
+    return [[{ active: behavior.pipelineActive ? 1 : 0 }]] // repouso por padrão no harness unitário
   }
 
   // countLivePostDeployLeases via postDeployLaneHasCapacity → lane livre.
@@ -340,5 +348,45 @@ describe('subtarefa 3 — verificação pós-deploy só inicia com o motor em re
     expect(hPredicateError.deferredRows()).toHaveLength(0)
 
     await resetPipelineFacts()
+  })
+
+  // ── Refatoração para o resolver ÚNICO (resolvePostDeployGate) — os 4 cenários
+  // do gate pipeline_idle provados no método privado via harness mysql2-like.
+  describe('resolver único resolvePostDeployGate consumido por pipelineIsIdleForPostDeploy', () => {
+    /** Invoca o método privado (reflexão; sem tocar o fluxo completo de handle()). */
+    function invokeGate(verifier: PostDeployVerifier): Promise<boolean> {
+      return (verifier as unknown as { pipelineIsIdleForPostDeploy(): Promise<boolean> }).pipelineIsIdleForPostDeploy()
+    }
+
+    it('(a) flag desligada com pipeline ativo => true (flag_off — segue sem esperar)', async () => {
+      const h = createHarness({ pipelineActive: true, requireIdleFlagValue: 'false' })
+      expect(await invokeGate(h.verifier)).toBe(true)
+      // Flag off ⇒ curto-circuito: predicado canônico NEM é consultado.
+      expect(h.sqlCalls.filter(c => c.sql.toLowerCase().includes('exists(select 1 from subtarefas'))).toHaveLength(0)
+    })
+
+    it('(b) flag ligada + pipeline ativo ⇒ false (adiamento postdeploy_pipeline_busy fica com o chamador)', async () => {
+      const h = createHarness({ pipelineActive: true })
+      expect(await invokeGate(h.verifier)).toBe(false)
+      // Leitura da flag + consulta canônica aconteceram (flag ausente ⇒ LIGADO por fail-safe).
+      expect(h.sqlCalls.filter(c => c.sql.toLowerCase().includes("'motor.postdeploy.require_idle'"))).toHaveLength(1)
+      expect(h.sqlCalls.filter(c => c.sql.toLowerCase().includes('exists(select 1 from subtarefas'))).toHaveLength(1)
+    })
+
+    it('(c) flag ligada + motor em repouso ⇒ true', async () => {
+      const h = createHarness({ pipelineActive: false })
+      expect(await invokeGate(h.verifier)).toBe(true)
+    })
+
+    it('(d) erro da consulta canônica ⇒ fail-open true com console.warn', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      try {
+        const h = createHarness({ predicateSqlError: true })
+        expect(await invokeGate(h.verifier)).toBe(true)
+        expect(warn.mock.calls.some(c => String(c[0] ?? '').includes('[PostDeployVerifier] Gate pipeline_idle indisponível'))).toBe(true)
+      } finally {
+        warn.mockRestore()
+      }
+    })
   })
 })
