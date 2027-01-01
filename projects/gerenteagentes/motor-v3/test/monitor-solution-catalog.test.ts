@@ -451,6 +451,57 @@ describe('MonitorSolutionCatalog.recordReapplicationCount', () => {
     }
   })
 
+  it('sequencia fiel ao consumidor: recordReapplicationCount antes de recordApplication incrementa; depois do INSERT e tratado como ja contabilizado', async () => {
+    const applications: Array<{ solution_id: number; applied_block_event_id: number | null }> = []
+    const solutions = new Map<number, { resolved_count: number; last_resolved_at: Date | null }>([
+      [7, { resolved_count: 0, last_resolved_at: null }],
+    ])
+    const pool = {
+      query: vi.fn(async (sql: string, params: unknown[] = []) => {
+        const normalized = String(sql).replace(/\s+/g, ' ').trim()
+        if (normalized.includes('SELECT COUNT(*) AS total FROM motor_solution_applications')) {
+          const total = applications.filter(
+            app => app.solution_id === Number(params[0]) && app.applied_block_event_id === Number(params[1]),
+          ).length
+          return [[{ total }], []]
+        }
+        if (normalized.includes('INSERT INTO motor_solution_applications')) {
+          applications.push({
+            solution_id: Number(params[0]),
+            applied_block_event_id: params[4] == null ? null : Number(params[4]),
+          })
+          return [{ affectedRows: 1, insertId: applications.length }, []]
+        }
+        if (normalized.includes('UPDATE motor_error_solutions') && normalized.includes('resolved_count = resolved_count + 1')) {
+          const row = solutions.get(Number(params[0]))
+          if (row) {
+            row.resolved_count += 1
+            row.last_resolved_at = new Date()
+          }
+          return [{ affectedRows: row ? 1 : 0 }, []]
+        }
+        return [{ affectedRows: 1 }, []]
+      }),
+    } as unknown as Pool
+    const catalog = new MonitorSolutionCatalog(pool)
+
+    // Ordem correta: dedupe + incremento ANTES do INSERT em motor_solution_applications.
+    await expect(catalog.recordReapplicationCount({ solution_id: 7, block_event_id: 9001 })).resolves.toBe(true)
+    expect(solutions.get(7)!.resolved_count).toBe(1)
+    expect(solutions.get(7)!.last_resolved_at).toBeInstanceOf(Date)
+
+    await expect(catalog.recordApplication({
+      solution_id: 7,
+      applied_block_event_id: 9001,
+      task_id: 'task-p1-1',
+      used_existing: true,
+    })).resolves.toBe(true)
+
+    // Chamada fora da ordem documentada (depois do INSERT do mesmo bloqueio) é tratada como já contabilizada.
+    await expect(catalog.recordReapplicationCount({ solution_id: 7, block_event_id: 9001 })).resolves.toBe(false)
+    expect(solutions.get(7)!.resolved_count).toBe(1)
+  })
+
   it('falha de query simulada retorna false e loga warning (best-effort)', async () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
     try {
