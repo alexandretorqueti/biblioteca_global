@@ -56,6 +56,8 @@ export interface RealtimeOutboxDispatcherConfig {
   now?: () => number
   /** task-p2-1359 (subtarefa 1): teto de tentativas POR LINHA antes de 'dead'. */
   maxLineAttempts?: number
+  /** task-p2-1359 (subtarefa 2): janela de desordem limitada. */
+  disorderWindowN?: number
 }
 
 /**
@@ -139,6 +141,9 @@ const REQUEUE_MEMORIA_MAX = 500
 
 /** task-p2-1359 (subtarefa 1): teto padrão de tentativas POR LINHA antes de 'dead'. */
 export const MAX_LINE_ATTEMPTS_DEFAULT = 20
+/** task-p2-1359 (subtarefa 2): default da janela de desordem limitada por tarefa. */
+export const DISORDER_WINDOW_N_DEFAULT = 5
+/** task-p2-1359 (subtarefa 2): TTL do cache do último status publicado por tarefa (ms). */
 
 /** Drena eventos depois do commit, sem deixar a indisponibilidade do WS
  * desfazer ou bloquear a mutação que já foi confirmada no banco. */
@@ -166,6 +171,8 @@ export class RealtimeOutboxDispatcher {
   private readonly backoffMaxMs: number
   /** task-p2-1359 (subtarefa 1): teto de tentativas por linha antes de 'dead'. */
   private readonly maxLineAttempts: number
+  /** task-p2-1359 (subtarefa 2): tamanho da janela de desordem limitada por tarefa. */
+  private readonly disorderWindowN: number
   private readonly now: () => number
 
   constructor(private readonly pool: Pool, private readonly config: RealtimeOutboxDispatcherConfig = {}) {
@@ -175,6 +182,8 @@ export class RealtimeOutboxDispatcher {
     // Backoff POR LINHA reutiliza transientBackoffBase/Max como base semântica:
     // mesmo atraso inicial e mesmo teto do backoff transitório de ciclo.
     this.maxLineAttempts = Math.max(1, Math.floor(config.maxLineAttempts ?? MAX_LINE_ATTEMPTS_DEFAULT))
+    // task-p2-1359 (subtarefa 2): janela de desordem limitada por tarefa (default N=5).
+    this.disorderWindowN = Math.max(0, Math.floor(config.disorderWindowN ?? DISORDER_WINDOW_N_DEFAULT))
     this.now = config.now ?? (() => Date.now())
   }
 
@@ -212,6 +221,17 @@ export class RealtimeOutboxDispatcher {
       if (!diagnostics.ok) return this.registrarFalhaTransitoriaDeCiclo(diagnostics.error)
 
       let rows: OutboxRow[]
+      // task-p2-1359 (subtarefa 2): janela de desordem limitada por tarefa.
+      // O gate estrito anterior bloqueava qualquer sucessor enquanto houvesse
+      // uma linha anterior não-'published' — um 'failed' com backoff longo
+      // prendia a cauda inteira atrás dele. Agora um antecessor só bloqueia se:
+      //   - estiver dentro da própria janela de N sequências; OU
+      //   - for 'pending'/'dead' em QUALQUER distância (buraco real que ainda
+      //     pode ser entregue); OU
+      //   - for 'failed' DENTRO do seu backoff atual (pode voltar em breve).
+      // Antecessores 'failed' além do backoff E além da janela são pulados —
+      // o salto é registrado em log estruturado (um por ciclo/linha).
+      const agoraMs = this.now()
       try {
         [rows] = await this.pool.query<OutboxRow[]>(
           `SELECT o.event_id, o.task_id, o.source_task_id, o.project_id, o.subtask_id, o.type,
@@ -225,9 +245,15 @@ export class RealtimeOutboxDispatcher {
                  WHERE earlier.task_id = o.task_id
                    AND earlier.per_task_seq < o.per_task_seq
                    AND earlier.delivery_status <> 'published'
+                   AND (
+                     earlier.per_task_seq > o.per_task_seq - ?
+                     OR earlier.delivery_status IN ('pending', 'dead')
+                     OR (earlier.delivery_status IN ('failed') AND earlier.next_attempt_at > NOW())
+                   )
               ))
             ORDER BY o.task_id ASC, o.per_task_seq ASC
             LIMIT 100`,
+          [this.disorderWindowN],
         )
       } catch (error) {
         // O requeue em memória permanece intacto para o próximo ciclo.
@@ -235,6 +261,8 @@ export class RealtimeOutboxDispatcher {
       }
 
       const fila = this.tomarFilaDoCiclo(rows)
+      // Registra em log estruturado as linhas destravadas pela janela de desordem.
+      this.registrarSaltosDeJanela(fila)
       let algumaLinhaFalhou = false
       for (let i = 0; i < fila.length; i++) {
         const resultado = await this.publishRow(fila[i]!)
@@ -519,6 +547,7 @@ export class RealtimeOutboxDispatcher {
    * abortar o ciclo com backoff e requeue — sem rejeição para o chamador.
    */
   private async publishRow(row: OutboxRow): Promise<ResultadoPublicacao> {
+
     let event: RealtimeOutboxEvent
     try {
       event = {
@@ -583,5 +612,39 @@ export class RealtimeOutboxDispatcher {
     this.consecutiveFailures = 0
     this.alertEmitted = false
     return { ok: true }
+  }
+
+  /**
+   * task-p2-1359 (subtarefa 2): registra em log estruturado os antecessores
+   * 'failed' além do backoff E da janela que destravam a fila de uma tarefa
+   * (o "salto" que a nova cláusula NOT EXISTS permite). Decisão puramente em
+   * memória sobre a própria fila do ciclo — zero queries extras. Um registro
+   * por tarefa com salto, no máximo um por ciclo.
+   */
+  private registrarSaltosDeJanela(fila: OutboxRow[]): void {
+    if (!fila.length || this.disorderWindowN <= 0) return
+    const tarefasComSalto = new Set<number>()
+    for (const row of fila) {
+      const taskId = Number(row.task_id)
+      if (!Number.isFinite(taskId) || taskId <= 0 || tarefasComSalto.has(taskId)) continue
+      const seqAtual = Number(row.per_task_seq)
+      let saltou = false
+      for (const anterior of fila) {
+        if (anterior === row) continue
+        if (Number(anterior.task_id) !== taskId) continue
+        const seqAnterior = Number(anterior.per_task_seq)
+        // Antecessor na mesma fila já é evidência de que linhas bloqueantes foram puladas.
+        if (seqAnterior < seqAtual && seqAnterior <= seqAtual - this.disorderWindowN - 1) { saltou = true; break }
+      }
+      if (!saltou) continue
+      console.error(JSON.stringify({
+        event: 'realtime_outbox_janela_desordem_salto',
+        taskId,
+        linhaDestravada: row.event_id,
+        perTaskSeq: seqAtual,
+        disorderWindowN: this.disorderWindowN,
+      }))
+      tarefasComSalto.add(taskId)
+    }
   }
 }
