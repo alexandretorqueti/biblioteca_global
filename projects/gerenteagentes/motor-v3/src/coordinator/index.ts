@@ -71,4 +71,7 @@ export {
 export { SanitizeSessionService, type SanitizeSessionResult, type ConsoleArchiver } from './SanitizeSessionService.js'
 // task-p2-1398 subtarefa 3 — porta opcional de revisão de plano consumida
 // pelo TaskCoordinator (runner concreto em src/review).
+// postdeploy-bf66d649 (plano-review-3/2651, subtarefa 2) — leitura do rascunho
+// órfão pendente consumida pelo TaskCoordinator antes do claim.
+export type { PendingPlanDraftSnapshot } from './TaskCoordinator.js'
 export type { PlanReviewPort } from './TaskCoordinator.js'
