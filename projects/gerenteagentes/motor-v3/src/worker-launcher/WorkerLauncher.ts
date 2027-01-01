@@ -1074,12 +1074,15 @@ export class WorkerLauncher {
           // Sem handoff (Monitor/Pós-deploy): tenta abort preventivo via adapter
           // aguardando aborted===true; se o abort não for confirmado, recua para
           // handoff seguro sem criar segunda sessão concorrente.
+          // IMPORTANTE: estas lanes não têm reconciliador automático — elas
+          // dependem do tratamento explícito de `sessionHandedOff === true`
+          // nos consumidores (MonitorResolutionConsumer e PostDeployVerifier).
           try { this.config.onSupersededPreviousSession?.({ sessionId: previousSessionId }) } catch {}
           let abortOk = false
-          const maybeAbort = (context.consoleApi as { abortSession?: unknown } | undefined)?.abortSession
-          if (typeof maybeAbort === 'function') {
+          const api = context.consoleApi as { abortSession?: (id: string) => Promise<{ aborted?: boolean }> } | undefined
+          if (api && typeof api.abortSession === 'function') {
             try {
-              const r = await (maybeAbort as (id: string) => Promise<{ aborted?: boolean }>)(previousSessionId)
+              const r = await api.abortSession(previousSessionId)
               abortOk = Boolean(r && r.aborted === true)
             } catch { /* abort não confirmado ⇒ cai no handoff abaixo */ }
           }
