@@ -260,4 +260,68 @@ describe('GerenteAgentesService — confirmarDeploy publica realtime no commit (
     expect(registrarEvento).not.toHaveBeenCalled();
     expect(despachar).not.toHaveBeenCalled();
   });
+
+  // ---- task-1447 subtarefa 1: deduplicação de faltantes no resumo de recusa ----
+
+  it('faltantes idênticos repetidos 4× produzem uma única ocorrência na mensagem de recusa', async () => {
+    const { service, capturado, despachar } = montar({ rotas: {
+      '/deploy-verification': { body: {
+        emProducao: false,
+        evidencias: [],
+        faltantes: [
+          { arquivo: 'projects/gerenteagentes/package.json', commit: 'abc1234', motivo: 'conteúdo diverge do ref de produção' },
+          { arquivo: 'projects/gerenteagentes/package.json', commit: 'abc1234', motivo: 'conteúdo diverge do ref de produção' },
+          { arquivo: 'projects/gerenteagentes/package.json', commit: 'abc1234', motivo: 'conteúdo diverge do ref de produção' },
+          { arquivo: 'projects/gerenteagentes/package.json', commit: 'abc1234', motivo: 'conteúdo diverge do ref de produção' },
+        ],
+      } },
+    }});
+
+    let erroCapturado: unknown;
+    try {
+      await service.confirmarDeploy({ id: 42 } as never, 1151, 'alexandre');
+    } catch (e) {
+      erroCapturado = e;
+    }
+    const mensagem = String((erroCapturado as { message?: string })?.message ?? '');
+    expect(mensagem.startsWith('Tarefa ainda não deployada')).toBe(true);
+    const ocorrencias = mensagem.split('package.json: conteúdo diverge do ref de produção').length - 1;
+    expect(ocorrencias, `esperada 1 ocorrência, obtida ${ocorrencias}: ${mensagem}`).toBe(1);
+    expect(capturado.inserts).toHaveLength(0);
+    expect(despachar).not.toHaveBeenCalled();
+  });
+
+  it('faltantes distintos são todos preservados na ordem original', async () => {
+    const { service, capturado, despachar } = montar({ rotas: {
+      '/deploy-verification': { body: {
+        emProducao: false,
+        evidencias: [],
+        faltantes: [
+          { arquivo: 'src/a.ts', commit: 'aaa1111', motivo: 'conteúdo diverge do ref de produção' },
+          { arquivo: 'src/b.ts', commit: 'bbb2222', motivo: 'commit não é ancestral da produção' },
+          { arquivo: 'src/a.ts', commit: 'aaa1111', motivo: 'conteúdo diverge do ref de produção' },
+          { arquivo: 'src/c.ts', commit: 'ccc3333', motivo: 'arquivo ausente na produção' },
+        ],
+      } },
+    }});
+
+    let erroCapturado: unknown;
+    try {
+      await service.confirmarDeploy({ id: 42 } as never, 1151, 'alexandre');
+    } catch (e) {
+      erroCapturado = e;
+    }
+    const mensagem = String((erroCapturado as { message?: string })?.message ?? '');
+    expect(mensagem).toContain('faltantes');
+    // os três distintos permanecem, a duplicata de src/a.ts não aparece duas vezes
+    for (const arquivo of ['src/a.ts', 'src/b.ts', 'src/c.ts']) {
+      expect(mensagem).toContain(arquivo);
+    }
+    expect(mensagem.split('src/a.ts: conteúdo diverge do ref de produção').length - 1).toBe(1);
+    // ordem original preservada: a antes de b antes de c
+    expect(mensagem.indexOf('src/a.ts')).toBeLessThan(mensagem.indexOf('src/b.ts'));
+    expect(mensagem.indexOf('src/b.ts')).toBeLessThan(mensagem.indexOf('src/c.ts'));
+    expect(capturado.inserts).toHaveLength(0);
+    expect(despachar).not.toHaveBeenCalled();
+  });
 });

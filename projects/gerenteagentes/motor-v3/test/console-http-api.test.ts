@@ -852,3 +852,82 @@ describe('ConsoleHttpApi — parede de overflow no ramo terminal-sem-resposta (t
     await expect(api.getSessionStatus(session)).resolves.toMatchObject({ isComplete: false })
   })
 })
+
+// Regressão do bloqueio 5499 (tarefa 1501, 2027-01-01): o passthrough de
+// `/api/sessions/describe` do Console devolve `status: 'running'` sem
+// `hasActiveRun` e sem `endedAt` para runs ativos no Gateway. Sem inferir
+// `laneBusy: true`, o AnalysisSessionRecoveryReconciler injetava [RECOVERY]
+// em cima do run vivo (EmbeddedAttemptSessionTakeoverError).
+describe('ConsoleHttpApi — laneBusy inferido de status running do describe (bloqueio 5499)', () => {
+  afterEach(() => { vi.unstubAllGlobals() })
+
+  it('infere laneBusy=true quando describe retorna status=running sem hasActiveRun e sem endedAt', async () => {
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(jsonResponse({
+        status: 'running',
+        startedAt: 1798786347864,
+        updatedAt: 1798786347921,
+      }))
+      .mockResolvedValueOnce(jsonResponse({ messages: [] })))
+    const api = new ConsoleHttpApi('http://console.local', 'token-de-teste')
+
+    const status = await api.getSessionStatus({ sessionId: 's-5499', sessionKey: 'agent:programador-senior:analysis-qwen4-35b-a3b-cpu-1501', agentId: 'programador-senior' })
+
+    expect(status.isComplete).toBe(false)
+    expect(status.laneBusy).toBe(true)
+  })
+
+  it('infere laneBusy=true para state=active ou status=processing sem hasActiveRun e sem endedAt', async () => {
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ state: 'active' }))
+      .mockResolvedValueOnce(jsonResponse({ messages: [] }))
+      .mockResolvedValueOnce(jsonResponse({ status: 'processing' }))
+      .mockResolvedValueOnce(jsonResponse({ messages: [] })))
+    const api = new ConsoleHttpApi('http://console.local', 'token-de-teste')
+
+    const active = await api.getSessionStatus({ sessionId: 's-active', sessionKey: 'agent:a:k-active', agentId: 'a' })
+    const processing = await api.getSessionStatus({ sessionId: 's-proc', sessionKey: 'agent:a:k-proc', agentId: 'a' })
+
+    expect(active.laneBusy).toBe(true)
+    expect(processing.laneBusy).toBe(true)
+  })
+
+  it('nao infere laneBusy quando hasActiveRun=false (respeita guardStaleRuns)', async () => {
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ status: 'running', hasActiveRun: false }))
+      .mockResolvedValueOnce(jsonResponse({ messages: [] })))
+    const api = new ConsoleHttpApi('http://console.local', 'token-de-teste')
+
+    const status = await api.getSessionStatus({ sessionId: 's-stale', sessionKey: 'agent:a:k-stale', agentId: 'a' })
+
+    expect(status.laneBusy).toBeUndefined()
+  })
+
+  it('nao infere laneBusy quando endedAt esta presente', async () => {
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ status: 'running', endedAt: 1798785690817 }))
+      .mockResolvedValueOnce(jsonResponse({ messages: [] })))
+    const api = new ConsoleHttpApi('http://console.local', 'token-de-teste')
+
+    const status = await api.getSessionStatus({ sessionId: 's-ended', sessionKey: 'agent:a:k-ended', agentId: 'a' })
+
+    expect(status.laneBusy).toBeUndefined()
+  })
+
+  it('preserva detector de zumbi de overflow sem emitir laneBusy quando hasActiveRun esta ausente', async () => {
+    const stale = Date.now() - 30 * 60_000
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(jsonResponse({
+        status: 'running',
+        updatedAt: stale,
+        latestCompactionCheckpoint: { checkpointId: 'cp-zumbi', reason: 'overflow-retry', createdAt: stale },
+      }))
+      .mockResolvedValueOnce(jsonResponse({ messages: [] })))
+    const api = new ConsoleHttpApi('http://console.local', 'token-de-teste')
+
+    const status = await api.getSessionStatus({ sessionId: 's-zumbi-5499', sessionKey: 'agent:a:k-zumbi-5499', agentId: 'a' })
+
+    expect(status.lastRunError).toContain('context overflow')
+    expect(status.laneBusy).toBeUndefined()
+  })
+})

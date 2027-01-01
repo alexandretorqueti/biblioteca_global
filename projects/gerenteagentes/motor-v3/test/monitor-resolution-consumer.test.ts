@@ -114,6 +114,7 @@ function fakeEnvironment(options: FakeOptions = {}) {
     error: options.workerResult?.error,
     attempts: options.workerResult?.attempts ?? 1,
     model: options.workerResult?.model ?? 'gpt-5.6-sol',
+    ...(options.workerResult?.sessionHandedOff !== undefined ? { sessionHandedOff: options.workerResult.sessionHandedOff } : {}),
   }))
   if (options.workerError) executeTask.mockRejectedValueOnce(options.workerError)
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -500,15 +501,44 @@ describe('MonitorResolutionConsumer — contagem honesta de reuso (subtarefa 2)'
 
   it('reuso via SOLUCAO_UTILIZADA_ID incrementa a linha REAPLICADA, nao uma nova', async () => {
     const env = fakeEnvironment()
+    const applications: Array<{ solution_id: number; applied_block_event_id: number | null; used_existing: number }> = []
+    const solutions: Array<{ id: number; resolved_count: number; last_resolved_at: Date | null }> = [
+      { id: 7, resolved_count: 0, last_resolved_at: null },
+    ]
     // Veredito fixo de reuso (independe do default do ambiente); solutionExists confirma a linha reaplicada.
     env.executeTask.mockResolvedValue({ success: true, attempts: 1, model: 'gpt-5.6-sol', response: `${VEREDITO_REUSO_BASE}\nSOLUCAO_UTILIZADA_ID: 7` })
-    // solutionExists confirma a linha reaplicada; demais queries seguem o fluxo padrão do ambiente.
     const originalQuery = env.pool.query.getMockImplementation()!
     ;(env.pool.query as ReturnType<typeof vi.fn>).mockImplementation(async (sql: string, params?: unknown[]) => {
-      if (normalizedIncludes(String(sql), 'FROM motor_error_solutions') && normalizedIncludes(String(sql), 'WHERE id = ? LIMIT 1')) {
-        // Registra a consulta interceptada para as asserções de ordem/parâmetros continuarem válidas.
-        env.queries.push({ sql: String(sql).replace(/\s+/g, ' ').trim(), params: params ?? [], via: 'pool' })
-        return [[{ id: 7 }], []]
+      const normalized = String(sql).replace(/\s+/g, ' ').trim()
+      if (normalizedIncludes(normalized, 'FROM motor_error_solutions') && normalizedIncludes(normalized, 'WHERE id = ? LIMIT 1')) {
+        env.queries.push({ sql: normalized, params: params ?? [], via: 'pool' })
+        const found = solutions.filter(s => s.id === Number((params ?? [])[0]))
+        return [found.map(s => ({ id: s.id })), []]
+      }
+      if (normalizedIncludes(normalized, 'FROM motor_solution_applications') && normalizedIncludes(normalized, 'applied_block_event_id')) {
+        env.queries.push({ sql: normalized, params: params ?? [], via: 'pool' })
+        const total = applications.filter(
+          a => a.solution_id === Number((params ?? [])[0]) && a.applied_block_event_id === Number((params ?? [])[1]),
+        ).length
+        return [[{ total }], []]
+      }
+      if (normalizedIncludes(normalized, 'INSERT INTO motor_solution_applications')) {
+        env.queries.push({ sql: normalized, params: params ?? [], via: 'pool' })
+        applications.push({
+          solution_id: Number((params ?? [])[0]),
+          used_existing: Number((params ?? [])[3]),
+          applied_block_event_id: (params ?? [])[4] == null ? null : Number((params ?? [])[4]),
+        })
+        return [{ affectedRows: 1, insertId: applications.length }, []]
+      }
+      if (normalizedIncludes(normalized, 'UPDATE motor_error_solutions') && normalizedIncludes(normalized, 'resolved_count = resolved_count + 1')) {
+        env.queries.push({ sql: normalized, params: params ?? [], via: 'pool' })
+        const row = solutions.find(s => s.id === Number((params ?? [])[0]))
+        if (row) {
+          row.resolved_count += 1
+          row.last_resolved_at = new Date()
+        }
+        return [{ affectedRows: row ? 1 : 0 }, []]
       }
       return originalQuery(String(sql), params ?? [])
     })
@@ -525,6 +555,10 @@ describe('MonitorResolutionConsumer — contagem honesta de reuso (subtarefa 2)'
     expect(insert!.params[0]).toBe(7)
     expect(insert!.params[3]).toBe(1)
     expect(insert!.params[4]).toBe(45)
+
+    // Estado real atualizado: linha nasceu com resolved_count=0 e virou 1 no primeiro reuso.
+    expect(solutions[0]!.resolved_count).toBe(1)
+    expect(solutions[0]!.last_resolved_at).toBeInstanceOf(Date)
 
     // Dedupe primeiro (nenhuma aplicação anterior deste par), depois o incremento na MESMA linha reaplicada.
     const dedupe = env.queries.findIndex(q => q.sql.includes('FROM motor_solution_applications') && q.sql.includes('applied_block_event_id'))
@@ -574,20 +608,44 @@ describe('MonitorResolutionConsumer — contagem honesta de reuso (subtarefa 2)'
   })
 
   it('segunda entrega do MESMO block_event_id nao conta duas vezes', async () => {
-    let priorTotal = 0
+    const applications: Array<{ solution_id: number; applied_block_event_id: number | null; used_existing: number }> = []
+    const solutions: Array<{ id: number; resolved_count: number; last_resolved_at: Date | null }> = [
+      { id: 7, resolved_count: 0, last_resolved_at: null },
+    ]
     const env = fakeEnvironment()
     // Veredito fixo de reuso (independe do default do ambiente).
     env.executeTask.mockResolvedValue({ success: true, attempts: 1, model: 'gpt-5.6-sol', response: `${VEREDITO_REUSO_BASE}\nSOLUCAO_UTILIZADA_ID: 7` })
-    // Novo fluxo pós-correção: como SOLUCAO_UTILIZADA_ID resolve para uma linha existente, o
-    // registerResolution nem chega a rodar — o dedupe próprio dele por block_event_id deixa de ser
-    // exercido no reuso. A unicidade do incremento passa a depender só da checagem COUNT de
-    // recordReapplicationCount (controlada aqui por priorTotal); demais queries seguem o padrão.
     const originalQuery2 = env.pool.query.getMockImplementation()!
     ;(env.pool.query as ReturnType<typeof vi.fn>).mockImplementation(async (sql: string, params?: unknown[]) => {
-      if (normalizedIncludes(String(sql), 'FROM motor_error_solutions') && normalizedIncludes(String(sql), 'WHERE id = ? LIMIT 1')) return [[{ id: 7 }], []]
-      if (normalizedIncludes(String(sql), 'FROM motor_solution_applications') && normalizedIncludes(String(sql), 'applied_block_event_id')) {
-        env.queries.push({ sql: String(sql).replace(/\s+/g, ' ').trim(), params: params ?? [], via: 'pool' })
-        return [[{ total: priorTotal }], []]
+      const normalized = String(sql).replace(/\s+/g, ' ').trim()
+      if (normalizedIncludes(normalized, 'FROM motor_error_solutions') && normalizedIncludes(normalized, 'WHERE id = ? LIMIT 1')) {
+        const found = solutions.filter(s => s.id === Number((params ?? [])[0]))
+        return [found.map(s => ({ id: s.id })), []]
+      }
+      if (normalizedIncludes(normalized, 'FROM motor_solution_applications') && normalizedIncludes(normalized, 'applied_block_event_id')) {
+        env.queries.push({ sql: normalized, params: params ?? [], via: 'pool' })
+        const total = applications.filter(
+          a => a.solution_id === Number((params ?? [])[0]) && a.applied_block_event_id === Number((params ?? [])[1]),
+        ).length
+        return [[{ total }], []]
+      }
+      if (normalizedIncludes(normalized, 'INSERT INTO motor_solution_applications')) {
+        env.queries.push({ sql: normalized, params: params ?? [], via: 'pool' })
+        applications.push({
+          solution_id: Number((params ?? [])[0]),
+          used_existing: Number((params ?? [])[3]),
+          applied_block_event_id: (params ?? [])[4] == null ? null : Number((params ?? [])[4]),
+        })
+        return [{ affectedRows: 1, insertId: applications.length }, []]
+      }
+      if (normalizedIncludes(normalized, 'UPDATE motor_error_solutions') && normalizedIncludes(normalized, 'resolved_count = resolved_count + 1')) {
+        env.queries.push({ sql: normalized, params: params ?? [], via: 'pool' })
+        const row = solutions.find(s => s.id === Number((params ?? [])[0]))
+        if (row) {
+          row.resolved_count += 1
+          row.last_resolved_at = new Date()
+        }
+        return [{ affectedRows: row ? 1 : 0 }, []]
       }
       return originalQuery2(String(sql), params ?? [])
     })
@@ -596,14 +654,15 @@ describe('MonitorResolutionConsumer — contagem honesta de reuso (subtarefa 2)'
 
     const firstIncrement = env.queries.find(q => q.sql.includes('UPDATE motor_error_solutions') && q.sql.includes('resolved_count = resolved_count + 1'))
     expect(firstIncrement).toBeDefined() // primeira entrega do bloqueio: incrementa a linha reaplicada
+    expect(solutions[0]!.resolved_count).toBe(1)
 
-    // Segunda entrega do MESMO bloqueio (mesmo id=45): a aplicação anterior com o par já existe → nenhum UPDATE.
-    priorTotal = 1
+    // Segunda entrega do MESMO bloqueio (mesmo id=45): a aplicação anterior com o par já existe no array stateful → nenhum UPDATE.
     await env.consumer.handle(blockedMessage())
 
     const increments = env.queries.filter(q => q.sql.includes('UPDATE motor_error_solutions') && q.sql.includes('resolved_count = resolved_count + 1'))
     expect(increments).toHaveLength(1) // o mesmo block_event_id nunca conta duas vezes
     expect(increments[0]!.params).toEqual([7]) // sempre na linha REAPLICADA — nunca numa nova/outra classe
+    expect(solutions[0]!.resolved_count).toBe(1)
     // Trava do novo fluxo: nenhuma das duas entregas emite query do registro (registerResolution é
     // pulado no caminho de reuso válido); a unicidade acima vem exclusivamente da checagem COUNT.
     expect(env.queries.some(q => q.sql.includes('INSERT INTO motor_error_solutions'))).toBe(false)
@@ -640,5 +699,31 @@ describe('MonitorResolutionConsumer — contagem honesta de reuso (subtarefa 2)'
     } finally {
       warnSpy.mockRestore()
     }
+  })
+
+  it('trata sessionHandedOff=true sem parsear veredito, mantendo bloqueio ativo e notificando sessão viva', async () => {
+    const env = fakeEnvironment({
+      workerResult: {
+        success: false,
+        sessionHandedOff: true,
+        attempts: 1,
+        model: 'gpt-5.6-sol',
+        error: 'Sessão anterior com run ativo; retomada transferida ao reconciliador',
+        response: VEREDITO_RESOLVIDO,
+      },
+    })
+
+    await env.consumer.handle(blockedMessage())
+
+    const eventNames = env.events.map(e => e.evento)
+    expect(eventNames).toContain('monitor_resolution_handed_off')
+    expect(eventNames).not.toContain('monitor_resolution_unblocked')
+    expect(eventNames).not.toContain('monitor_resolution_kept_blocked')
+    expect(eventNames).not.toContain('monitor_resolution_finished')
+    expect(env.queries.some(q => q.sql.includes('UPDATE bloqueios SET resolved_at'))).toBe(false)
+    expect(env.notifier.notify).toHaveBeenCalledTimes(1)
+    expect(env.notifier.notify).toHaveBeenCalledWith(expect.objectContaining({
+      summary: expect.stringMatching(/segue viva/i),
+    }))
   })
 })

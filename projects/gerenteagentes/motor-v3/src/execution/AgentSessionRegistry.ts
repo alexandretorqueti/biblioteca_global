@@ -25,6 +25,10 @@
 // sessão substituída — este módulo NÃO toca nele.
 // ---------------------------------------------------------------------------
 
+import { SUPERSEDED_NEUTRAL_SIGNATURE } from '../shared/failureSignature.js'
+
+export { SUPERSEDED_NEUTRAL_SIGNATURE }
+
 /** Propósitos de sessão geridos pelo registro (mesmos valores da coluna). */
 export type AgentSessionPurpose = 'development' | 'baseline_fix'
 
@@ -86,9 +90,9 @@ export async function closeSupersededAgentSessions(
   const closeReason = buildSupersededCloseReason(input.sessionKey)
   const result = await db.query(
     `UPDATE motor_agent_sessions
-        SET status='closed', close_reason=?, closed_at=NOW(), last_activity_at=NOW()
+        SET status='closed', close_reason=?, last_failure_signature=?, closed_at=NOW(), last_activity_at=NOW()
       WHERE subtarefa_id=? AND purpose=? AND status='active' AND session_key<>?`,
-    [closeReason, input.subtaskId, input.purpose, input.sessionKey],
+    [closeReason, SUPERSEDED_NEUTRAL_SIGNATURE, input.subtaskId, input.purpose, input.sessionKey],
   )
   return { affectedRows: affectedRowsOf(result) }
 }
@@ -127,7 +131,7 @@ export async function closeSupersededAgentSessionByRuntime(
     throw new Error('closeSupersededAgentSessionByRuntime exige runtimeSessionId ou sessionKey')
   }
   const closeReason = buildSupersededCloseReason(input.successorToken)
-  const signature = input.signature ?? 'superseded_neutral'
+  const signature = input.signature ?? SUPERSEDED_NEUTRAL_SIGNATURE
   const result = await db.query(
     `UPDATE motor_agent_sessions
         SET status='closed', close_reason=?, last_failure_signature=?, closed_at=NOW(), last_activity_at=NOW()

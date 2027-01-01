@@ -313,12 +313,37 @@ export class CrudService {
     }
   }
 
-  private colunaDaTabela(tabela: MySqlTable, nome: string): Column {
-    const coluna = getTableColumns(tabela)[nome]
-    if (!coluna) {
-      throw new BadRequestException(`Coluna desconhecida: ${nome}`)
+  private colunaDaTabela(
+    tabela: MySqlTable,
+    nome: string,
+    contexto?: { projeto: ProjetoResumo; resource: string },
+  ): Column {
+    const colunas = getTableColumns(tabela)
+    const colunaDireta = colunas[nome]
+    if (colunaDireta) {
+      return colunaDireta as unknown as Column
     }
-    return coluna as unknown as Column
+
+    const correspondencias = Object.values(colunas).filter(
+      (col) => col.name === nome,
+    )
+    if (correspondencias.length > 1) {
+      throw new BadRequestException(`Coluna ambígua: ${nome}`)
+    }
+    if (correspondencias.length === 1) {
+      return correspondencias[0] as unknown as Column
+    }
+
+    if (
+      nome === "status" &&
+      contexto?.resource === "tarefas" &&
+      this.ehTarefasDoMotor(tabela)
+    ) {
+      throw new BadRequestException(
+        `tarefas não possuem coluna status (status é derivado pelo motor); use GET /api/${contexto.projeto.slug}/tarefas-com-status[?status=...]`,
+      )
+    }
+    throw new BadRequestException(`Coluna desconhecida: ${nome}`)
   }
 
   private valorParaColuna(coluna: Column, valor: string): unknown {
@@ -464,7 +489,7 @@ export class CrudService {
 
     // Valida filtros contra a tabela ANTES de abrir conexão.
     const condicoes = Object.entries(params.filters).map(([nome, valor]) => {
-      const coluna = this.colunaDaTabela(tabela, nome)
+      const coluna = this.colunaDaTabela(tabela, nome, { projeto, resource })
       return eq(coluna as never, this.valorParaColuna(coluna, valor) as never)
     })
     // Tenancy intra-projeto: filtro row-level adicional (extensão por slug).
@@ -485,7 +510,7 @@ export class CrudService {
 
     // Valida e prepara orderBy contra a tabela ANTES de abrir conexão.
     const orderByCols = params.orderBy?.map((item) => {
-      const coluna = this.colunaDaTabela(tabela, item.campo)
+      const coluna = this.colunaDaTabela(tabela, item.campo, { projeto, resource })
       const normalizedValuesLast = item.valuesLast
         ? this.validarValuesLast(coluna, item.valuesLast, item.campo)
         : undefined

@@ -114,6 +114,84 @@ describe('TaskCoordinator — replay nunca abre segunda revisão (task-p2-1400/2
   })
 })
 
+describe('TaskCoordinator — ciclo rascunho-antes-da-revisão (flag ligada)', () => {
+  it('persiste o draft (veredito NULL) ANTES da primeira chamada a planReviewer.run() e materializa após o parecer', async () => {
+    const callOrder: string[] = []
+    let draftRow: { hasDraft: boolean; veredito: string | null; materializadoEm: boolean; consumidoEm: boolean } | null = null
+    let vereditoDuranteRun: string | null | undefined = undefined
+
+    const repository: Record<string, unknown> = {
+      getTask: vi.fn(async () => task()),
+      claimAnalysis: vi.fn(async () => true),
+      releaseAnalysisClaim: vi.fn(async () => { callOrder.push('releaseAnalysisClaim') }),
+      getPlanReviewEnabled: vi.fn(async () => true),
+      persistAnalysis: vi.fn(async () => {
+        callOrder.push('persistAnalysis')
+        draftRow = { hasDraft: true, veredito: null, materializadoEm: false, consumidoEm: false }
+      }),
+      getPlanReviewDraftState: vi.fn(async () => {
+        callOrder.push('getPlanReviewDraftState')
+        return draftRow
+      }),
+      materializeDraftForExecution: vi.fn(async () => {
+        callOrder.push('materializeDraftForExecution')
+        return { status: 'materialized', subtaskCount: 2 }
+      }),
+    }
+    const runner = { start: vi.fn(async () => PLAN_OUTCOME()) }
+    const run = vi.fn(async () => {
+      callOrder.push('planReviewer.run')
+      vereditoDuranteRun = draftRow?.veredito
+      return { status: 'revised' as const, plan: {}, model: 'm-revisor', provider: 'p-revisor', sessionKey: null }
+    })
+    const coordinator = new TaskCoordinator(repository as unknown as TaskCoordinatorRepository, runner as never, new MessageBus(), {
+      planReviewer: { run },
+    })
+
+    await coordinator.handle(createQueueMessage({ type: 'TASK_RESUME_REQUESTED', taskId: 'task-900', executionId: 'source-exec', payload: {} }))
+
+    expect(repository.persistAnalysis).toHaveBeenCalledTimes(1)
+    expect(draftRow).not.toBeNull()
+    expect(vereditoDuranteRun).toBeNull()
+    expect(callOrder).toEqual([
+      'persistAnalysis',
+      'getPlanReviewDraftState',
+      'planReviewer.run',
+      'materializeDraftForExecution',
+      'releaseAnalysisClaim',
+    ])
+  })
+
+  it('exceção do revisor após persistência não perde o rascunho e segue fail-open até materializar', async () => {
+    let draftRow: { hasDraft: boolean; veredito: string | null } | null = null
+    const repository: Record<string, unknown> = {
+      getTask: vi.fn(async () => task()),
+      claimAnalysis: vi.fn(async () => true),
+      releaseAnalysisClaim: vi.fn(async () => {}),
+      getPlanReviewEnabled: vi.fn(async () => true),
+      persistAnalysis: vi.fn(async () => {
+        draftRow = { hasDraft: true, veredito: null }
+      }),
+      getPlanReviewDraftState: vi.fn(async () => draftRow),
+      materializeDraftForExecution: vi.fn(async () => ({ status: 'materialized', subtaskCount: 2 })),
+    }
+    const runner = { start: vi.fn(async () => PLAN_OUTCOME()) }
+    const run = vi.fn(async () => {
+      throw new Error('falha transitória do revisor')
+    })
+    const coordinator = new TaskCoordinator(repository as unknown as TaskCoordinatorRepository, runner as never, new MessageBus(), {
+      planReviewer: { run },
+    })
+
+    await coordinator.handle(createQueueMessage({ type: 'TASK_RESUME_REQUESTED', taskId: 'task-900', executionId: 'source-exec', payload: {} }))
+
+    expect(draftRow).toEqual({ hasDraft: true, veredito: null })
+    expect(repository.persistAnalysis).toHaveBeenCalledTimes(1)
+    expect(repository.materializeDraftForExecution).toHaveBeenCalledTimes(1)
+    expect(repository.releaseAnalysisClaim).toHaveBeenCalledTimes(1)
+  })
+})
+
 // --- AnalysisSessionRecoveryReconciler: recuperação nunca abre revisão e só anuncia ready com subtarefas ---
 
 const taskRec: TaskSnapshot = {
@@ -130,7 +208,10 @@ const recoveryRow = {
   analysis_attempt_id: 'attempt-1', model_attempt: 1, analysis_started_at: taskRec.analysisStartedAt,
 }
 
-function setupReconciler(materializeImpl?: (taskId: string, executionId: string, registration: unknown) => Promise<{ status: string; subtaskCount?: number } | null>) {
+function setupReconciler(
+  materializeImpl?: (taskId: string, executionId: string, registration: unknown) => Promise<{ status: string; subtaskCount?: number } | null>,
+  publishTaskResumeImpl?: (taskId: string, executionId: string) => Promise<void>,
+) {
   const queries: Array<{ sql: string; params: unknown[] }> = []
   const pool = {
     query: vi.fn(async (sql: string, params: unknown[] = []) => {
@@ -156,11 +237,13 @@ function setupReconciler(materializeImpl?: (taskId: string, executionId: string,
   const events: Array<{ evento: string; payload?: Record<string, unknown> | null }> = []
   const taskEvents = { record: vi.fn(async (_taskId: string, evento: string, _ator?: string, payload?: Record<string, unknown> | null) => { events.push({ evento, payload }) }) }
   const publishTaskReady = vi.fn(async () => undefined)
+  const publishTaskResume = publishTaskResumeImpl ? vi.fn(publishTaskResumeImpl) : vi.fn(async () => undefined)
   const reconciler = new AnalysisSessionRecoveryReconciler(pool, repository as unknown as RecRepository, runner, consoleApi, {
     taskEvents,
     publishTaskReady,
+    publishTaskResume,
   })
-  return { repository, events, publishTaskReady, reconciler }
+  return { repository, events, publishTaskReady, publishTaskResume, reconciler }
 }
 
 describe('AnalysisSessionRecoveryReconciler — recuperação reaproveita outcome sem segunda revisão (task-p2-1400/2488)', () => {
@@ -183,14 +266,36 @@ describe('AnalysisSessionRecoveryReconciler — recuperação reaproveita outcom
     expect(completed?.payload).toMatchObject({ planMaterializado: true, materializationStatus: 'materialized' })
   })
 
-  it('plano recuperado SEM parecer persistido ⇒ NÃO anuncia ready; registra pendência para o caminho canônico', async () => {
-    const { events, publishTaskReady, reconciler } = setupReconciler(async () => ({ status: 'no_verdict' }))
+  it('plano recuperado SEM parecer persistido ⇒ NÃO anuncia ready; registra pendência e enfileira replay automático para o mesmo executionId', async () => {
+    const { events, publishTaskReady, publishTaskResume, reconciler } = setupReconciler(async () => ({ status: 'no_verdict' }))
     await expect(reconciler.reconcile()).resolves.toBeUndefined()
-    await vi.waitFor(() => expect(events.some(e => e.evento === 'plan_materialization_pending_recovery')).toBe(true))
+    await vi.waitFor(() => expect(events.some(e => e.evento === 'plan_materialization_replay_enqueued')).toBe(true))
 
     expect(publishTaskReady).not.toHaveBeenCalled()
+    expect(publishTaskResume).toHaveBeenCalledWith(taskRec.taskId, 'exec-recovery-868')
     const pending = events.find(e => e.evento === 'plan_materialization_pending_recovery')
     expect(pending?.payload).toMatchObject({ sessionId: 55, executionId: 'exec-recovery-868', status: 'no_verdict' })
+    const enqueued = events.find(e => e.evento === 'plan_materialization_replay_enqueued')
+    expect(enqueued?.payload).toMatchObject({ sessionId: 55, executionId: 'exec-recovery-868', status: 'no_verdict' })
+  })
+
+  it('plano recuperado SEM parecer + falha ao enfileirar replay ⇒ registra evento durável de falha e não anuncia ready', async () => {
+    const { events, publishTaskReady, publishTaskResume, reconciler } = setupReconciler(
+      async () => ({ status: 'no_verdict' }),
+      async () => { throw new Error('outbox indisponível') },
+    )
+    await expect(reconciler.reconcile()).resolves.toBeUndefined()
+    await vi.waitFor(() => expect(events.some(e => e.evento === 'plan_materialization_replay_failed')).toBe(true))
+
+    expect(publishTaskReady).not.toHaveBeenCalled()
+    expect(publishTaskResume).toHaveBeenCalledWith(taskRec.taskId, 'exec-recovery-868')
+    const failed = events.find(e => e.evento === 'plan_materialization_replay_failed')
+    expect(failed?.payload).toMatchObject({
+      sessionId: 55,
+      executionId: 'exec-recovery-868',
+      status: 'no_verdict',
+      error: 'outbox indisponível',
+    })
   })
 
   it('draft já materializado em recuperação anterior ⇒ already_materialized também anuncia ready (idempotente)', async () => {

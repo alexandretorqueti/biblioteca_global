@@ -1236,6 +1236,34 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
   }
 
   /**
+   * Contexto da funcionalidade vinculada à tarefa (`funcionalidades`) para o
+   * marcador `{contexto_funcionalidade}` da revisão de plano.
+   */
+  async getTaskFeatureContext(taskId: string): Promise<string | null> {
+    const [rows] = await this.pool.query<Array<RowDataPacket & {
+      slug: string | null
+      nome: string | null
+      descricao: string | null
+    }>>(
+      `SELECT f.slug, f.nome, f.descricao
+         FROM tarefas t
+         INNER JOIN funcionalidades f ON f.id = t.funcionalidade_id
+        WHERE t.external_id = ? OR CAST(t.id AS CHAR) = ?
+        LIMIT 1`,
+      [taskId, taskId],
+    )
+    const row = rows[0]
+    if (!row) return null
+    const parts: string[] = []
+    if (row.nome && row.nome.trim()) parts.push(row.nome.trim())
+    if (row.slug && row.slug.trim()) parts.push(`(${row.slug.trim()})`)
+    const header = parts.join(' ').trim()
+    const desc = row.descricao && row.descricao.trim() ? row.descricao.trim() : ''
+    if (header && desc) return `${header}: ${desc}`
+    return header || desc || null
+  }
+
+  /**
    * task-p2-1400/2487 — MATERIALIZAÇÃO CONDICIONADA AO PARECER (entregável 4).
    *
    * Contrato: o plano drafted pela análise (task_plan_reviews, subtarefa 2485)
