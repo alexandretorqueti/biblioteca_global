@@ -1076,10 +1076,11 @@ export class WorkerLauncher {
           // handoff seguro sem criar segunda sessão concorrente.
           try { this.config.onSupersededPreviousSession?.({ sessionId: previousSessionId }) } catch {}
           let abortOk = false
-          const maybeAbort = (context.consoleApi as { abortSession?: unknown } | undefined)?.abortSession
-          if (typeof maybeAbort === 'function') {
+          const api = context.consoleApi as { abortSession?: unknown } | undefined
+          const abortFn = api?.abortSession
+          if (typeof abortFn === 'function') {
             try {
-              const r = await (maybeAbort as (id: string) => Promise<{ aborted?: boolean }>)(previousSessionId)
+              const r = await (abortFn as (id: string) => Promise<{ aborted?: boolean }>).call(api, previousSessionId)
               abortOk = Boolean(r && r.aborted === true)
             } catch { /* abort não confirmado ⇒ cai no handoff abaixo */ }
           }
