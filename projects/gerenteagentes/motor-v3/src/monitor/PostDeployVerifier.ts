@@ -1486,7 +1486,7 @@ export class PostDeployVerifier {
           ...(transition ? { transition } : {}),
         },
       })
-      await this.safeRecord(batchId, 'postdeploy_lane_full', {
+      await this.safeRecordLaneEvent(message, batchId, 'postdeploy_lane_full', {
         delayMs: laneDelayMs,
         ...(state.race ? { race: true } : {}),
         deferCount: step,
@@ -1497,7 +1497,7 @@ export class PostDeployVerifier {
         // o backoff atingiu o teto (a lane está presa em reemissão máxima, mas
         // continua viva). UMA emissão por ciclo — reemissões exaustas
         // subsequentes não repetem (newlyExhausted exige transição real).
-        await this.safeRecord(batchId, 'postdeploy_lane_stuck', {
+        await this.safeRecordLaneEvent(message, batchId, 'postdeploy_lane_stuck', {
           deferCount: step,
           backoffLevel: laneFullBackoffLevel(step),
           delayMs: laneDelayMs,
@@ -5903,9 +5903,72 @@ export class PostDeployVerifier {
     }
   }
 
+  /**
+   * Identificador de tarefa REAL para eventos pós-deploy (subtarefa — correção
+   * pós-deploy postdeploy_lane_stuck/lane_full). O `MySqlTaskEventRecorder`
+   * casa o taskId por `external_id` (ou id numérico) em `tarefas`; o prefixo
+   * `'batch:'` NUNCA casa com nenhuma linha e o INSERT...SELECT gravava 0 linhas
+   * SEM lançar erro — os eventos da lane eram descartados silenciosamente.
+   *
+   * Duas camadas (mesma forma canônica do padrão L~2012 e de DeployRepository:
+   * `SELECT ... FROM deploy_requests dr INNER JOIN tarefas t ON t.id=dr.tarefa_id
+   * WHERE dr.batch_id=?`):
+   * (1) `message.taskId` presente E numérico → usado direto (casa com
+   *     `tarefas.external_id OR CAST(id AS CHAR)` no MySqlTaskEventRecorder);
+   *     taskId não-numérico NÃO é aceito na camada 1 — se fosse um id externo
+   *     que não casa com a tarefa real do batch, o INSERT...SELECT gravaria 0
+   *     linhas silenciosamente, exatamente o defeito corrigido aqui. Ele cai no
+   *     fallback; só quando nada resolver vira identificador final;
+   * (2) senão, consulta `deploy_requests INNER JOIN tarefas ON t.id=dr.tarefa_id
+   *     WHERE dr.batch_id=?` para achar a tarefa REAL do lote (COALESCE igual ao
+   *     BATCH_TASKS_SQL); apenas se nada resolver mantém-se o identificador
+   *     anterior (`batch:<id>`, fail-open: auditoria nunca derruba nem engana o
+   *     fluxo principal).
+   */
+  private async resolveLaneEventTaskId(batchId: string, message?: QueueMessage): Promise<string> {
+    const fromMessage = String(message?.taskId ?? '').trim()
+    if (/^\d+$/.test(fromMessage)) return fromMessage
+    try {
+      const [rows] = await this.pool.query<Array<RowDataPacket & { task_external_id: string | null }>>(
+        `SELECT COALESCE(NULLIF(t.external_id,''), CAST(t.id AS CHAR)) AS task_external_id
+           FROM deploy_requests dr
+           JOIN tarefas t ON t.id = dr.tarefa_id
+          WHERE dr.batch_id = ?
+          ORDER BY dr.id
+          LIMIT 1`,
+        [batchId],
+      )
+      const resolved = rows[0]?.task_external_id != null ? String(rows[0].task_external_id) : ''
+      if (resolved !== '') return resolved
+    } catch (error) {
+      console.warn('[PostDeployVerifier] Falha ao resolver tarefa do batch para evento da lane (fail-open):', error instanceof Error ? error.message : String(error))
+    }
+    // Fail-open histórico: identificador antigo — nunca lança.
+    return `batch:${batchId}`
+  }
+
   private async safeRecord(batchId: string, evento: string, payload: Record<string, unknown>): Promise<void> {
     try {
       await this.events.record(`batch:${batchId}`, evento, 'motor', payload)
+    } catch {
+      // Auditoria nunca derruba o fluxo principal
+    }
+  }
+
+  /**
+   * Variante de `safeRecord` com resolução de tarefa real (eventos da lane:
+   * postdeploy_lane_full / postdeploy_lane_stuck). Mantém a semântica fail-open
+   * idêntica — qualquer falha na resolução ou no sink é engolida aqui.
+   */
+  private async safeRecordLaneEvent(
+    message: QueueMessage,
+    batchId: string,
+    evento: string,
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    try {
+      const taskId = await this.resolveLaneEventTaskId(batchId, message)
+      await this.events.record(taskId, evento, 'motor', payload)
     } catch {
       // Auditoria nunca derruba o fluxo principal
     }
