@@ -25,10 +25,19 @@ import type { OperationLogger, OperationOutcome, OperationPhase } from '../comma
 import type { AnalystConsole } from '../analysis/ConsoleAnalystRunner.js'
 import type { PostDeploySessionTarget } from '../shared/postDeploySessionProbe.js'
 import { isSessionNotFoundError } from '../shared/consoleTransientErrors.js'
-import {
-  isMotorIdleQuery as motorIdlePredicateIsMotorIdleQuery,
-  postDeployRequiresIdleQuery as sharedPostDeployRequiresIdleQuery,
-} from '../shared/motorIdlePredicate.js'
+import { resolvePostDeployGate } from '../shared/motorIdlePredicate.js'
+
+/**
+ * deploy_kind do projeto — espelha o ENUM de projeto_motor_config.deploy_kind
+ * (migration 0104_standalone_project_layout.sql) e os tipos inline usados em
+ * DeployTaskContext/DeployRepository ('blue-green-api' | 'script' |
+ * 'container-rebuild' | 'manual'). O export permite aos testes unitários
+ * fixar a mesma fonte sem duplicar literais.
+ */
+export type PostDeployKind = 'blue-green-api' | 'script' | 'container-rebuild' | 'manual'
+
+/** Espelho runtime do ENUM (usado pelo resolver para validar o valor lido). */
+const POST_DEPLOY_KINDS: readonly string[] = ['blue-green-api', 'script', 'container-rebuild', 'manual']
 import { createPostDeploySessionProbe, type PostDeploySessionProbeResult, type PostDeploySessionProbeStatus } from '../shared/postDeploySessionProbe.js'
 import {
   findPostDeploySessionsByCommit,
@@ -838,6 +847,23 @@ export const BATCH_TASKS_SQL = `
          JOIN projeto_motor_config pmc ON pmc.projeto_id = t.projeto_id
          LEFT JOIN agentes a ON a.id = pc.agente_id
         WHERE dr.batch_id = ?`
+
+/**
+ * Query mínima batch→tarefa→projeto para o deploy_kind (subtarefa 2 da correção
+ * pós-deploy de 1415): MESMAS junções canônicas do BATCH_TASKS_SQL acima —
+ * deploy_requests → tarefas → projetos_captados/projeto_motor_config. Sem SQL
+ * novo publicado nem rota nova: consulta puramente interna, fail-open por design
+ * (resolveDeployKindForBatch). DISTINCT evita linhas repetidas quando o lote tem
+ * várias requests/tarefas no mesmo projeto; ORDER BY id dá determinismo ao LIMIT.
+ */
+const DEPLOY_KIND_BY_BATCH_SQL = `SELECT DISTINCT pmc.deploy_kind AS deploy_kind
+         FROM deploy_requests dr
+         JOIN tarefas t ON t.id = dr.tarefa_id
+         JOIN projetos_captados pc ON pc.id = t.projeto_id
+         JOIN projeto_motor_config pmc ON pmc.projeto_id = t.projeto_id
+        WHERE dr.batch_id = ?
+        ORDER BY pmc.projeto_id ASC
+        LIMIT 1`
 
 interface SubtaskRow extends RowDataPacket {
   id: number
@@ -1840,17 +1866,16 @@ export class PostDeployVerifier {
     const operationId = randomUUID()
     try {
       await this.logOperation(batchId, 'received', 'executed', message, { operationId })
+      // Decisão MANUAL vs auditoria automática passa SEMPRE pelo resolver interno
+      // (subtarefa 2): payload.deployKind quando presente; senão a config do projeto
+      // via batch→tarefa→projeto — reentradas sem payload (retry/bootScan/resume/
+      // sessionHandedOff) não podem ignorar projeto_motor_config.deploy_kind='manual'.
+      const deployKind = await this.resolveDeployKindForBatch(batchId, message)
       // Deploy manual não tem um endpoint ou evidência HTTP produzida pelo
       // motor. A conclusão é deliberadamente positiva e auditável, deixando
       // explícita a responsabilidade da verificação humana.
-      if (message.payload?.deployKind === 'manual') {
-        await this.safeRecord(batchId, 'postdeploy_manual_verification_required', {
-          instruction: 'Verificar manualmente o serviço/projeto após a promoção.',
-        })
-        await this.persistVerification(batchId, 'consistent', JSON.stringify({ status: 'MANUAL', manualVerificationRequired: true }), 0)
-        await this.logOperation(batchId, 'completed', 'succeeded', message, {
-          operationId, reasonCode: 'manual_deploy_verification_required',
-        })
+      if (deployKind === 'manual') {
+        await this.recordManualVerificationRequired(batchId, message, operationId)
         return
       }
       await this.runVerification(batchId, message, operationId)
@@ -1958,6 +1983,59 @@ export class PostDeployVerifier {
     // 4) Decisão consciente: não-DB relança (caminho DLQ); DB retorna (ack).
     if (!database) {
       throw error instanceof Error ? error : new Error(String(error))
+    }
+  }
+
+  /**
+   * Encerramento MANUAL canônico (extraído para o handle() E o boot scan usarem o
+   * MESMO caminho — regra da casa "gate corrigido num ponto exige varrer os irmãos"):
+   * registra postdeploy_manual_verification_required + persiste verificação
+   * consistent/MANUAL + log completed succeeded com reasonCode único por caminho.
+   */
+  private async recordManualVerificationRequired(
+    batchId: string,
+    message: QueueMessage,
+    operationId: string,
+    opts?: { source?: 'boot_scan' },
+  ): Promise<void> {
+    await this.safeRecord(batchId, 'postdeploy_manual_verification_required', {
+      instruction: 'Verificar manualmente o serviço/projeto após a promoção.',
+    })
+    await this.persistVerification(batchId, 'consistent', JSON.stringify({ status: 'MANUAL', manualVerificationRequired: true }), 0)
+    await this.logOperation(batchId, 'completed', 'succeeded', message, {
+      operationId,
+      ...(opts?.source ? { source: opts.source } : {}),
+      reasonCode: 'manual_deploy_verification_required',
+    })
+  }
+
+  /**
+   * Fonte única da decisão MANUAL vs auditoria automática (subtarefa 2 da correção
+   * pós-deploy de 1415): quem decide e quem usa compartilham esta resolução — não
+   * mais `message.payload?.deployKind` isolado. Precedência:
+   *   1. payload.deployKind quando presente ('manual' ⇒ encerramento humano);
+   *   2. senão projeto_motor_config.deploy_kind via batch→tarefa→projeto
+   *      (DEPLOY_KIND_BY_BATCH_SQL); NULL/ausente/desconhecido ⇒ NÃO-manual —
+   *      mesma semântica do default ?? 'blue-green-api' de DeployRepository;
+   *   3. falha de consulta NUNCA trava o pós-deploy: warn + seguir como não-manual
+   *      (fail-open dos gates deste arquivo).
+   */
+  private async resolveDeployKindForBatch(batchId: string, message: QueueMessage): Promise<PostDeployKind | null> {
+    const fromPayload = message.payload?.deployKind
+    if (fromPayload === 'manual') return 'manual'
+    try {
+      const [rows] = await this.pool.query<Array<RowDataPacket & { deploy_kind?: string | null }>>(DEPLOY_KIND_BY_BATCH_SQL, [batchId])
+      const raw = String(rows[0]?.deploy_kind ?? '').trim()
+      // ENUM estrito do MySQL só aceita os quatro valores; qualquer outro conteúdo
+      // é tratado como ausente (não-manual), nunca inventa decisão humana.
+      if (!raw || !POST_DEPLOY_KINDS.includes(raw as PostDeployKind)) return null
+      return raw as PostDeployKind
+    } catch (error) {
+      console.warn(
+        `[PostDeployVerifier] Falha ao resolver deploy_kind do batch ${batchId} — seguindo como NÃO-MANUAL (fail-open):`,
+        error instanceof Error ? error.message : String(error),
+      )
+      return null
     }
   }
 
@@ -3018,7 +3096,7 @@ export class PostDeployVerifier {
         continue
       }
 
-      // Cria tarefa de correção (pausada)
+      // Cria tarefa de correção (despausada, auto_start=1 — padrão anti-incidente-1247)
       const correctionTaskId = await this.createCorrectionTask(
         task,
         finding,
@@ -3077,8 +3155,14 @@ export class PostDeployVerifier {
         batchId,
       })
 
-      // Insere tarefa pausada. `tarefas` NÃO tem coluna `status` física —
+      // Insere tarefa DESPAUSADA com auto_start=1 (espelho DeployRepository
+      // deployfix-, 2026-12-09). `tarefas` NÃO tem coluna `status` física —
       // status é derivado (DerivedTaskStatusResolver); tarefa nova ⇒ 'planned'.
+      // Nascer pausada (paused_at=NOW()) fazia o TASK_RESUME_REQUESTED publicado
+      // na mesma transação ser rejeitado pelo coordenador (task_paused) e a
+      // correção morrer em silêncio — padrão anti-incidente-1247: o resume agora
+      // casa porque a tarefa já nasce apta a executar e o auto_start=1 libera o
+      // intake automático sem esperar comando humano.
       //
       // Relação estruturada origem→corretiva (tarefa revisão-da-incongruente,
       // migration 0149): `correcao_origem_tarefa_id` é gravada na MESMA
@@ -3087,9 +3171,9 @@ export class PostDeployVerifier {
       // ela é o `originTask` e a terceira tarefa C nasce apontando para B.
       const [result] = await connection.query<ResultSetHeader>(
         `INSERT INTO tarefas
-           (external_id, projeto_id, titulo, descricao, tipo, correcao_origem_tarefa_id, paused_at, created_at, updated_at)
+           (external_id, projeto_id, titulo, descricao, tipo, correcao_origem_tarefa_id, auto_start, paused_at, created_at, updated_at)
          VALUES
-           (?, ?, ?, ?, 'desenvolvimento', ?, NOW(), NOW(), NOW())`,
+           (?, ?, ?, ?, 'desenvolvimento', ?, 1, NULL, NOW(), NOW())`,
         [
           externalId,
           originTask.projeto_id,
@@ -5000,6 +5084,14 @@ export class PostDeployVerifier {
           if (isOrphanRunning && heartbeatStale) {
             await this.logStaleRescue(batchId, syntheticMessage, retryCount)
           }
+          // Boot scan também respeita o encerramento MANUAL via config do projeto:
+          // antes desta correção a varredura chamava runVerification direto e um
+          // projeto com deploy_kind='manual' recebia auditoria HTTP indevida no boot.
+          const bootDeployKind = await this.resolveDeployKindForBatch(batchId, syntheticMessage)
+          if (bootDeployKind === 'manual') {
+            await this.recordManualVerificationRequired(batchId, syntheticMessage, operationId, { source: 'boot_scan' })
+            continue
+          }
           await this.runVerification(batchId, syntheticMessage, operationId)
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error)
@@ -6093,29 +6185,26 @@ export class PostDeployVerifier {
   }
 
   /**
-   * Gate pipeline_idle (task-p2-1385/2465): flag reversível SEM deploy,
-   * lida da fonte ÚNICA compartilhada (`postDeployRequiresIdleQuery` /
-   * `POST_DEPLOY_REQUIRE_IDLE_FLAG_KEY` em src/shared/motorIdlePredicate.ts —
-   * o SQL literal da chave vive ONLY lá). Semântica preservada bit-a-bit do
-   * reader histórico: ausente ⇒ LIGADO por default (fail-safe — comportamento
-   * novo é o padrão); false/0/'false'/'0' ⇒ DESLIGADO (comportamento
-   * histórico). Falha de leitura NUNCA trava o claim: assume ligado e segue
-   * para a checagem do predicado canônico.
+   * O pipeline está em repouso para o pós-deploy?
    *
-   * task-p2-1401 subtarefa: delega à fonte ÚNICA compartilhada
-   * (`postDeployRequiresIdleQuery` em src/shared/motorIdlePredicate.ts), que é
-   * também consumida pelo PostDeployYieldReconciler — a mesma decisão vale para
-   * o gate de início E para a lane de pausa do pós-deploy. Sem SQL duplicado.
+   * Consome o RESOLVER ÚNICO `resolvePostDeployGate` (src/shared/
+   * motorIdlePredicate.ts — consolidado 2026-12-31, classe "gate corrigido num
+   * ponto, irmãos esquecidos"), a MESMA fonte canônica que alimenta o card
+   * Pós Deploy do Mapa de agentes (`WorkerActivity.readPostDeployActivity`) e,
+   * por composição da mesma flag+predicado, a lane de pausa do
+   * `PostDeployYieldReconciler`: decisão única entre card e gate. Semântica
+   * preservada bit-a-bit:
+   *   • flag DESLIGADA ⇒ true ('flag_off' — segue sem esperar);
+   *   • ligada + repouso ⇒ true ('idle');
+   *   • ligada + ativo ⇒ false ('pipeline_active' — adiamento
+   *     postdeploy_pipeline_busy handled pelo chamador);
+   *   • erro da consulta canônica ⇒ fail-open true com console.warn (o resolver
+   *     só captura internamente a leitura da flag; o wrapper mantém o fail-open
+   *     deste consumidor).
    */
-  private async postDeployRequiresIdleFlagEnabled(): Promise<boolean> {
-    return sharedPostDeployRequiresIdleQuery(this.pool)
-  }
-
-  /** O pipeline está em repouso para o pós-deploy? Predicado canônico compartilhado com DeployRepository.isMotorIdle(). */
   private async pipelineIsIdleForPostDeploy(): Promise<boolean> {
     try {
-      if (!await this.postDeployRequiresIdleFlagEnabled()) return true // Gate desligado ⇒ comportamento histórico.
-      return await motorIdlePredicateIsMotorIdleQuery(this.pool)
+      return (await resolvePostDeployGate(this.pool)).active
     } catch (error) {
       // Falha na consulta NUNCA trava o claim — comportamento histórico (fail-open), mesmo padrão da lane/sessão gate.
       console.warn('[PostDeployVerifier] Gate pipeline_idle indisponível (falha na consulta):', error instanceof Error ? error.message : String(error))
