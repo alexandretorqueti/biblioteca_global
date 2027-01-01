@@ -143,6 +143,14 @@ function buildEnvironment(options: EnvOptions = {}) {
       }))
       return [{ affectedRows: 1, insertId: nextId }, []]
     }
+    if (normalized.includes('FROM motor_solution_applications') && normalized.includes('applied_block_event_id')) {
+      const targetSolutionId = Number(params[0])
+      const targetBlockEventId = Number(params[1])
+      const total = applications.filter(
+        app => Number(app.solution_id) === targetSolutionId && Number(app.applied_block_event_id) === targetBlockEventId,
+      ).length
+      return [[{ total }], []]
+    }
     if (normalized.includes('INSERT INTO motor_solution_applications')) {
       // Subtarefa 2 (monitor-solucoes-contagem-reuso-1): applied_block_event_id é a 5a coluna do INSERT.
       applications.push({
@@ -355,6 +363,7 @@ describe('MonitorResolutionConsumer — integração com o catálogo de soluçõ
     const env = buildEnvironment({
       catalogRows: [catalogRow({ id: 7, error_signature: signature })],
     })
+    const beforeLastResolvedAt = env.solutions[0]!.last_resolved_at
     env.executeTask.mockResolvedValueOnce({
       success: true, attempts: 1, model: 'gpt-5.6-sol',
       response: [
@@ -383,6 +392,10 @@ describe('MonitorResolutionConsumer — integração com o catálogo de soluçõ
     // recordReapplicationCount na linha reaplicada (#7: 3 → 4), exatamente +1 por bloqueio.
     expect(env.solutions).toHaveLength(1)
     expect(env.solutions[0]).toMatchObject({ id: 7, resolved_count: 4 })
+    expect(env.solutions[0]!.last_resolved_at).toBeInstanceOf(Date)
+    if (beforeLastResolvedAt instanceof Date) {
+      expect(env.solutions[0]!.last_resolved_at!.getTime()).toBeGreaterThanOrEqual(beforeLastResolvedAt.getTime())
+    }
   })
 
   it('reuso com assinatura DIFERENTE da linha usedSolutionId (caso real #25/#worker_exhausted): catálogo inalterado e só a reaplicada incrementa (+1)', async () => {
