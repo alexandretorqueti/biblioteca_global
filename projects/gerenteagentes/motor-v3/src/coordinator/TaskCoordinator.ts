@@ -430,7 +430,23 @@ export class TaskCoordinator {
     private readonly bus: MessageBus,
     config: TaskCoordinatorConfig = {},
   ) {
-    this.executionIdFactory = config.analysisExecutionId ?? ((message) => `exec-analyze-${message.taskId}-${message.messageId}-attempt-${message.attempt || 1}`)
+    // postdeploy-30836170 (plano-review-3/2651, subtarefa 1): o replay
+    // disparado pelo AnalysisSessionRecoveryReconciler publica
+    // TASK_RESUME_REQUESTED com o MESMO executionId da análise recuperada —
+    // sem honrar esse campo a factory padrão derivava um id novo por mensagem,
+    // o coordinator claimia/persistia sob outro executionId e o draft órfão
+    // ficava permanente em task_plan_reviews. A fábrica padrão agora usa o
+    // executionId da mensagem quando presente; mensagens legadas sem esse
+    // campo mantêm exatamente o formato histórico.
+    // Leitura defensiva: campo ausente, não-string ou vazio ⇒ formato histórico.
+    this.executionIdFactory = config.analysisExecutionId ?? ((message) => {
+      const fromMessage = typeof (message as { executionId?: unknown }).executionId === 'string'
+        ? (message as { executionId: string }).executionId.trim()
+        : ''
+      return fromMessage
+        ? fromMessage
+        : `exec-analyze-${message.taskId}-${message.messageId}-attempt-${message.attempt || 1}`
+    })
     this.planReviewer = config.planReviewer ?? undefined
     this.commandPolicies = config.commandPolicies
     this.operationLogger = config.operationLogger

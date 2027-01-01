@@ -109,8 +109,11 @@ describe('TaskCoordinator', () => {
 
     await coordinator.handle(command())
 
-    expect(repository.claimAnalysis).toHaveBeenCalledWith('task-1', expect.stringContaining('exec-analyze-task-1-'))
-    expect(runner.start).toHaveBeenCalledWith(expect.objectContaining({ taskId: 'task-1' }), expect.any(String))
+    // postdeploy-30836170 (plano-review-3/2651, subtarefa 1): a fábrica padrão
+    // honra message.executionId quando presente; sem ele mantém o formato
+    // histórico exec-analyze-<taskId>-<messageId>-attempt-<n> (regressão abaixo).
+    expect(repository.claimAnalysis).toHaveBeenCalledWith('task-1', 'source-exec')
+    expect(runner.start).toHaveBeenCalledWith(expect.objectContaining({ taskId: 'task-1' }), 'source-exec')
     expect(events).toEqual(['EVENT_ANALYSIS_SELECTED', 'EVENT_ANALYSIS_STARTED'])
   })
 
@@ -126,9 +129,10 @@ describe('TaskCoordinator', () => {
 
     await coordinator.handle(command())
 
-    expect(lease.acquireAnalysisLease).toHaveBeenCalledWith('task-1', expect.stringContaining('exec-analyze-task-1-'), 90_000)
+    // postdeploy-30836170: lease e claim seguem o executionId da mensagem.
+    expect(lease.acquireAnalysisLease).toHaveBeenCalledWith('task-1', 'source-exec', 90_000)
     expect(vi.mocked(runner.start).mock.invocationCallOrder[0]).toBeGreaterThan(lease.acquireAnalysisLease.mock.invocationCallOrder[0])
-    expect(lease.releaseAnalysisLease).toHaveBeenCalledWith(expect.stringContaining('exec-analyze-task-1-'))
+    expect(lease.releaseAnalysisLease).toHaveBeenCalledWith('source-exec')
   })
 
   it('libera lease e claim quando não consegue adquirir a presença durável', async () => {
@@ -200,7 +204,7 @@ describe('TaskCoordinator', () => {
   it('preserva claim recuperável quando a mesma mensagem volta após queda', async () => {
     const resume = command()
     const { coordinator, repository, runner } = setup(task({
-      status: 'running', analysisStartedAt: new Date().toISOString(), analysisExecutionId: `exec-analyze-task-1-${resume.messageId}-attempt-1`,
+      status: 'running', analysisStartedAt: new Date().toISOString(), analysisExecutionId: resume.executionId,
     }))
 
     await coordinator.handle(resume)
@@ -213,7 +217,7 @@ describe('TaskCoordinator', () => {
   it('não reabre análise no consumidor quando a recuperação de sessão está pendente', async () => {
     const resume = command()
     const { coordinator, repository, runner } = setupGoverned(task({
-      status: 'analyzing', analysisStartedAt: new Date().toISOString(), analysisExecutionId: `exec-analyze-task-1-${resume.messageId}-attempt-1`,
+      status: 'analyzing', analysisStartedAt: new Date().toISOString(), analysisExecutionId: resume.executionId,
     }))
 
     await coordinator.handle(resume)
@@ -226,7 +230,7 @@ describe('TaskCoordinator', () => {
   it('registra a análise recuperável como rejeição sem liberar o claim', async () => {
     const resume = command()
     const { coordinator, entries } = setupGoverned(task({
-      status: 'analyzing', analysisStartedAt: new Date().toISOString(), analysisExecutionId: `exec-analyze-task-1-${resume.messageId}-attempt-1`,
+      status: 'analyzing', analysisStartedAt: new Date().toISOString(), analysisExecutionId: resume.executionId,
     }))
 
     await coordinator.handle(resume)
@@ -237,10 +241,12 @@ describe('TaskCoordinator', () => {
     expect(new Set(sequences).size).toBe(sequences.length)
   })
 
-  it('mantém a rejeição da política para claim de outra execução (messageId diferente)', async () => {
+  it('mantém a rejeição da política para claim de outra execução (executionId da mensagem diferente do claim persistido)', async () => {
+    // postdeploy-30836170: o executionId derivado agora é o da mensagem
+    // ('source-exec'); uma tarefa com claim de OUTRA execução continua rejeitada.
     const { coordinator, repository, runner, entries } = setupGoverned(task({
       status: 'analyzing', analysisStartedAt: new Date().toISOString(),
-      analysisExecutionId: 'exec-analyze-task-1-outro-message-id-attempt-1',
+      analysisExecutionId: 'outra-execucao-de-claim',
     }))
 
     await coordinator.handle(command())
@@ -467,6 +473,49 @@ describe('TaskCoordinator', () => {
       expect(runner.start).toHaveBeenCalled()
       expect(eventos.some(e => e.evento === 'resume_rejected_terminal')).toBe(false)
       expect(resumeRejectionNotifier.notifyResumeRejected).not.toHaveBeenCalled()
+    })
+  })
+
+  // postdeploy-30836170 (plano-review-3/2651, subtarefa 1) — regressão do formato
+  // histórico: mensagem SEM executionId mantém exatamente o id derivado anterior.
+  describe('fábrica padrão de executionId', () => {
+    it('mensagem sem executionId mantém o formato histórico exec-analyze-<taskId>-<messageId>-attempt-<n>', async () => {
+      const { coordinator, repository, runner } = setup()
+      const resume = createQueueMessage({ type: 'TASK_RESUME_REQUESTED', taskId: 'task-1', payload: {} })
+
+      await coordinator.handle(resume)
+
+      const esperado = `exec-analyze-task-1-${resume.messageId}-attempt-${resume.attempt || 1}`
+      expect(repository.claimAnalysis).toHaveBeenCalledWith('task-1', esperado)
+      expect(runner.start).toHaveBeenCalledWith(expect.objectContaining({ taskId: 'task-1' }), esperado)
+    })
+
+    it('executionId vazio ou em branco também cai no formato histórico', async () => {
+      const { coordinator, repository, runner } = setup()
+      const resumeVazia = createQueueMessage({ type: 'TASK_RESUME_REQUESTED', taskId: 'task-1', executionId: '', payload: {} })
+      const resumeBranca = createQueueMessage({ type: 'TASK_RESUME_REQUESTED', taskId: 'task-1', executionId: '   ', payload: {} })
+
+      await coordinator.handle(resumeVazia)
+
+      const esperadoVazia = `exec-analyze-task-1-${resumeVazia.messageId}-attempt-${resumeVazia.attempt || 1}`
+      expect(repository.claimAnalysis).toHaveBeenCalledWith('task-1', esperadoVazia)
+
+      vi.mocked(repository.claimAnalysis).mockClear()
+      await coordinator.handle(resumeBranca)
+
+      const esperadoBranca = `exec-analyze-task-1-${resumeBranca.messageId}-attempt-${resumeBranca.attempt || 1}`
+      expect(repository.claimAnalysis).toHaveBeenCalledWith('task-1', esperadoBranca)
+    })
+
+    it('mensagem com executionId presente é honrada (sem re-derivar formato histórico)', async () => {
+      const { coordinator, repository } = setup()
+      // Espelho do contrato do replay pós-recuperação (reconciliador → fila):
+      // o mesmo executionId da análise recuperada chega na mensagem.
+      const resume = createQueueMessage({ type: 'TASK_RESUME_REQUESTED', taskId: 'task-1', executionId: 'exec-recovery-868', payload: {} })
+
+      await coordinator.handle(resume)
+
+      expect(repository.claimAnalysis).toHaveBeenCalledWith('task-1', 'exec-recovery-868')
     })
   })
 })
