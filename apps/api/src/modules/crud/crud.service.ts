@@ -318,20 +318,32 @@ export class CrudService {
     nome: string,
     contexto?: { projeto: ProjetoResumo; resource: string },
   ): Column {
-    const coluna = getTableColumns(tabela)[nome]
-    if (!coluna) {
-      if (
-        nome === "status" &&
-        contexto?.resource === "tarefas" &&
-        this.ehTarefasDoMotor(tabela)
-      ) {
-        throw new BadRequestException(
-          `tarefas não possuem coluna status (status é derivado pelo motor); use GET /api/${contexto.projeto.slug}/tarefas-com-status[?status=...]`,
-        )
-      }
-      throw new BadRequestException(`Coluna desconhecida: ${nome}`)
+    const colunas = getTableColumns(tabela)
+    const colunaDireta = colunas[nome]
+    if (colunaDireta) {
+      return colunaDireta as unknown as Column
     }
-    return coluna as unknown as Column
+
+    const correspondencias = Object.values(colunas).filter(
+      (col) => col.name === nome,
+    )
+    if (correspondencias.length > 1) {
+      throw new BadRequestException(`Coluna ambígua: ${nome}`)
+    }
+    if (correspondencias.length === 1) {
+      return correspondencias[0] as unknown as Column
+    }
+
+    if (
+      nome === "status" &&
+      contexto?.resource === "tarefas" &&
+      this.ehTarefasDoMotor(tabela)
+    ) {
+      throw new BadRequestException(
+        `tarefas não possuem coluna status (status é derivado pelo motor); use GET /api/${contexto.projeto.slug}/tarefas-com-status[?status=...]`,
+      )
+    }
+    throw new BadRequestException(`Coluna desconhecida: ${nome}`)
   }
 
   private valorParaColuna(coluna: Column, valor: string): unknown {
