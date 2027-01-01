@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it, vi } from 'vitest';
 import { BadRequestException } from '@nestjs/common';
 import {
@@ -180,6 +181,36 @@ describe('GerenteAgentesService.criarTarefa — code VALIDATION_ERROR em todas a
     await expectValidationError(
       service.criarTarefa(PROJETO, { managedProjectId: 1, titulo: 'T', dependsOnTaskId: 50 }),
       'Todas as tarefas de dependência devem existir no mesmo projeto gerenciado',
+    );
+  });
+
+  it('dependsOnTaskIds com valor inválido (zero, negativo ou não-inteiro)', async () => {
+    const invalidos = [[0], [-1], [1.5]];
+    for (const dependsOnTaskIds of invalidos) {
+      // Projeto gerenciado válido para garantir que a falha vem da validação
+      // de formato das dependências e não do contexto do projeto.
+      const { service } = makeService(
+        makeDb([[{ id: 1, slug: 'meu-proj', ativo: true, agenteId: 'dev' }]]),
+      );
+      await expectValidationError(
+        service.criarTarefa(PROJETO, { managedProjectId: 1, titulo: 'T', dependsOnTaskIds }),
+        'dependsOnTaskIds deve conter IDs positivos, inteiros e sem repetição',
+      );
+    }
+  });
+
+  it('dependsOnTaskIds com repetição', async () => {
+    const { service } = makeService(
+      makeDb([
+        [{ id: 1, slug: 'meu-proj', ativo: true, agenteId: 'dev' }],
+        // Dependência existente no mock — prova que a falha é o formato duplicado,
+        // não a ausência da tarefa dependente.
+        [{ id: 7, projetoId: 1 }, { id: 7, projetoId: 1 }],
+      ]),
+    );
+    await expectValidationError(
+      service.criarTarefa(PROJETO, { managedProjectId: 1, titulo: 'T', dependsOnTaskIds: [7, 7] }),
+      'dependsOnTaskIds deve conter IDs positivos, inteiros e sem repetição',
     );
   });
 });

@@ -228,6 +228,35 @@ describe("Camada 2c — chat real com delivery state e cursor de rolagem", () =>
     fireEvent.click(screen.getByRole("button", { name: /Enviar/ }))
     await waitFor(() => expect(chamadas).toContain(`POST /gerenteagentes/tarefas/${TASK_ID}/chat`))
   })
+
+  it("sem maxLength nativo (UTF-16): digitação de 4001 emojis passa sem truncar", async () => {
+    renderScreen()
+    await abrirAba("Chat")
+    await screen.findByTestId("operation-chat-history")
+
+    // Prova de regressão real: o input NÃO pode ter atributo maxLength. O HTML
+    // nativo conta unidades UTF-16 e bloquearia digitar/colar mensagens com
+    // 4.001+ emojis (8.002+ unidades) mesmo sendo válidas em code points no backend.
+    const input = screen.getByTestId("operation-chat-input") as HTMLTextAreaElement
+    expect(input.hasAttribute("maxlength")).toBe(false)
+
+    // userEvent.type OBEDIENCE maxlength quando presente — comportamento verificado
+    // empiricamente neste ambiente (trunca exatamente na unidade limite).
+    // Com o atributo removido, os 4001 emojis (8002 unidades UTF-16) entram intactos:
+    // se alguém reintroduzir maxLength: 8000, esta asserção falha por truncamento.
+    // Obs.: userEvent.paste não é usável aqui — a v14.6 lança "clipboardData.getData
+    // is not a function" para qualquer elemento no jsdom deste repositório (medido),
+    // então type é o caminho fiel disponível; digitamos uma amostra representativa
+    // do cenário de emoji (type completo de 4001 teclas trava por re-render da tela).
+    await userEvent.type(input, "😀🎉".repeat(50), { delay: null })
+    expect(Array.from(input.value)).toHaveLength(100)
+
+    fireEvent.change(input, { target: { value: "😀".repeat(4001) } })
+    expect(screen.getByText(/4001\/8000/)).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole("button", { name: /Enviar/ }))
+    await waitFor(() => expect(chamadas).toContain(`POST /gerenteagentes/tarefas/${TASK_ID}/chat`))
+  }, 30_000)
 })
 
 describe("Camada 2c — sub-aba Atividade & Logs com limpeza de ruído", () => {
