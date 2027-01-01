@@ -244,9 +244,9 @@ export class RealtimeOutboxDispatcher {
                 SELECT 1 FROM realtime_event_outbox earlier
                  WHERE earlier.task_id = o.task_id
                    AND earlier.per_task_seq < o.per_task_seq
-                   AND earlier.delivery_status <> 'published'
+                   AND earlier.delivery_status NOT IN ('published', 'superseded')
                    AND (
-                     earlier.per_task_seq > o.per_task_seq - ?
+                     earlier.per_task_seq > CAST(o.per_task_seq AS SIGNED) - ?
                      OR earlier.delivery_status IN ('pending', 'dead')
                      OR (earlier.delivery_status IN ('failed') AND earlier.next_attempt_at > NOW())
                    )
