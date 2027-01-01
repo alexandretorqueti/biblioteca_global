@@ -71,7 +71,12 @@ interface TarefaFake {
   createdAt: string
   updatedAt: string
   capacityWait?: CapacityWaitProjection | null
+  /** Honestidade da execução (ST3 pós-deploy): 'ownerless' = running sem dono. */
+  runningHonesty?: { state: "running" | "ownerless" | "queue_wait"; reason: string | null; subtaskId?: number } | null
 }
+
+const OWNERLESS_600 = { state: "ownerless", reason: "Subtarefa #2 rodando sem lease nem sessão ativa.", subtaskId: 2 } as const
+const OWNERLESS_610 = { state: "ownerless", reason: "Lease expirado sem launcher ativo (subtarefa #3).", subtaskId: 3 } as const
 
 function tarefaFactory(id: number, titulo: string, status: string, overrides: Partial<TarefaFake> = {}): TarefaFake {
   return {
@@ -529,6 +534,46 @@ describe("Tarefa 1059 — regressão: espera legítima em tarefa não-terminal c
 
     await waitFor(() => {
       expect(screen.getByTestId("operation-map-task-capacity-wait-71")).toBeInTheDocument()
+    })
+  })
+})
+
+describe("OperationMapScreen — honestidade da execução ('Sem dono', ST3 pós-deploy)", () => {
+  it("renderiza tarefa ownerless com rótulo 'Sem dono'/ampulheta e motivo, sem rotular como IA trabalhando", async () => {
+    globalThis.__bundleMapa = bundleFalso([
+      tarefaFactory(600, "Tarefa sem dono", "running", { runningHonesty: OWNERLESS_600 }),
+    ])
+    renderScreen()
+
+    // Marcador do orb: ampulheta + identificador preservado (padrão capacity-wait).
+    await waitFor(() => {
+      expect(screen.getByTestId("operation-map-task-ownerless-600")).toBeInTheDocument()
+      expect(screen.getByTestId("operation-map-task-600")).toHaveAttribute("data-live", "false")
+    })
+
+    // Lista do radar (view Lista): statusLine vira 'Sem dono · <motivo>'.
+    fireEvent.click(screen.getByRole("tab", { name: "Lista" }))
+    const lista = screen.getByTestId("operation-map-radar-list")
+    expect(within(lista).getByTestId("operation-map-task-600")).toHaveTextContent("Sem dono")
+  })
+
+  it("detalhe da tarefa ownerless mostra chip 'Sem dono' em vez de 'Em execução'", async () => {
+    globalThis.__bundleMapa = bundleFalso([
+      tarefaFactory(610, "Tarefa sem dono detalhe", "running", { runningHonesty: OWNERLESS_610 }),
+    ])
+    renderScreen()
+
+    await waitFor(() => expect(screen.getByTestId("operation-map-task-610")).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId("operation-map-task-610"))
+
+    await waitFor(() => {
+      const chip = screen.getByTestId("task-detail-ownerless-610")
+      expect(chip).toHaveTextContent("Sem dono")
+      // O rótulo canônico 'Em execução' some do CHIP de status da tarefa
+      // (o marcador da lista mantém o status canônico por contrato — só o
+      // estado visível muda; aqui validamos que o chip do detalhe virou
+      // 'Sem dono', não mais 'Em execução').
+      expect(chip.textContent).toContain("Sem dono")
     })
   })
 })

@@ -175,6 +175,28 @@ export function RecoveryEligibilityTooltipContent({ eligibility, timezone = DEFA
   )
 }
 
+/**
+ * Honestidade da execução (postdeploy dev-running-sem-lease): quando a tarefa
+ * está 'running' mas não há lease/sessão ativa, o estado visível é "sem dono"
+ * (ampulheta + motivo), nunca "IA trabalhando" falso. Vem pronto no payload de
+ * `tarefas-com-status` (ST1/ST2); `null`/ausente = comportamento atual.
+ */
+export interface RunningHonesty {
+  state: "running" | "ownerless" | "queue_wait"
+  reason: string | null
+  subtaskId?: number
+}
+
+/** Tarefa sem dono agora: status canônico continua 'running', rótulo muda. */
+export function isOwnerlessRunning(task: Pick<FlowTask, "status" | "runningHonesty">): boolean {
+  return task.status === "running" && task.runningHonesty?.state === "ownerless"
+}
+
+/** Motivo do estado sem dono para tooltip/subtítulo; fallback genérico. */
+export function ownerlessReason(task: Pick<FlowTask, "runningHonesty">): string {
+  return task.runningHonesty?.reason ?? "Sem lease nem sessão ativa — nenhuma IA trabalhando nesta subtarefa."
+}
+
 export interface FlowTask {
   id: number
   titulo: string
@@ -198,6 +220,8 @@ export interface FlowTask {
   subtaskCount?: number
   recoveryEligibility?: RecoveryEligibility | null
   capacityWait?: CapacityWaitProjection | null
+  /** Honestidade da execução ('ownerless' = running sem dono); ST3 pós-deploy. */
+  runningHonesty?: RunningHonesty | null
   /** Vínculo com funcionalidade (tarefa 1221): dirige os quadros dinâmicos. */
   funcionalidadeId?: number | null
   /**
@@ -717,7 +741,8 @@ function Station({ station, tarefas, tarefasFiltradas, selectedTaskId, search, m
           >
           <Stack spacing={0.75}>
         {visibleTasks.map((task) => {
-          const aiActive = ACTIVE_AI_STATUSES.has(task.status)
+          // Ownerless não é IA trabalhando (regra do requisito): sai dos tons/contadores ativos.
+          const aiActive = ACTIVE_AI_STATUSES.has(task.status) && !isOwnerlessRunning(task)
           const matchesLegenda = taskMatchesLegenda(task, station)
           const isSelected = task.id === selectedTaskId
           const prioridade = deriveTaskPriority(task.status)
@@ -782,7 +807,7 @@ function Station({ station, tarefas, tarefasFiltradas, selectedTaskId, search, m
 
           // Animações (2.2): slide-in na chegada, pulsação em ativas, glow em IA
           const isMoving = movingIds.has(task.id)
-          const isAiActive = ACTIVE_AI_STATUSES.has(task.status)
+          const isAiActive = ACTIVE_AI_STATUSES.has(task.status) && !isOwnerlessRunning(task)
           const animationParts: string[] = []
           if (isMoving) animationParts.push("task-slide-in 0.5s ease-out 1")
           if (isAiActive && !isMoving) animationParts.push("task-pulse 2.5s ease-in-out infinite")
@@ -847,6 +872,12 @@ function Station({ station, tarefas, tarefasFiltradas, selectedTaskId, search, m
                     </Tooltip>
                   )}
                   {aiActive && <SettingsRounded aria-label="IA trabalhando" sx={{ flexShrink: 0, fontSize: 18, color: "warning.main", animation: "gear-spin 2s linear infinite", "@keyframes gear-spin": { to: { transform: "rotate(360deg)" } } }} />}
+                  {/* Sem dono (running sem lease/sessão): ampulheta + motivo no lugar de 'IA trabalhando'. */}
+                  {isOwnerlessRunning(task) && (
+                    <Tooltip title={ownerlessReason(task)} arrow>
+                      <HourglassBottomRounded aria-label="Sem dono" data-testid={`flow-task-ownerless-${task.id}`} sx={{ flexShrink: 0, fontSize: 17, color: "warning.main" }} />
+                    </Tooltip>
+                  )}
                   {waitingForCapacity && <Tooltip title={capacityWaitMessage(task.capacityWait!)} arrow><HourglassBottomRounded aria-label="Aguardando capacidade" data-testid={`flow-task-capacity-wait-${task.id}`} sx={{ flexShrink: 0, fontSize: 17, color: waitSeverity === "error" ? "error.main" : "warning.main" }} /></Tooltip>}
                   {waitSetupLabel && (
                     <Tooltip title={capacityWaitMessage(task.capacityWait!)} arrow>
@@ -1067,7 +1098,9 @@ export default function TaskFlowMap({ tarefas, selectedTaskId, search = "", moto
   }, [tarefas])
 
   const movingIds = useMemo(() => new Set(movements.map((movement) => movement.id)), [movements])
-  const activeAiCount = useMemo(() => tarefas.filter((task) => ACTIVE_AI_STATUSES.has(task.status)).length, [tarefas])
+  // Ownerless sai da contagem de IA trabalhando e é sinalizado à parte.
+  const ownerlessCount = useMemo(() => tarefas.filter(isOwnerlessRunning).length, [tarefas])
+  const activeAiCount = useMemo(() => tarefas.filter((task) => ACTIVE_AI_STATUSES.has(task.status) && !isOwnerlessRunning(task)).length, [tarefas])
 
   // ── Quadros dinâmicos de funcionalidade (tarefa 1221) ─────────────────────
   // R1/R2/R5: deriva estações 'func-<id>' a partir das tarefas concluídas ainda
@@ -1289,7 +1322,7 @@ export default function TaskFlowMap({ tarefas, selectedTaskId, search = "", moto
           <Stack direction="row" spacing={0.5} alignItems="center" data-testid="flow-ai-activity">
             <SettingsRounded sx={{ color: activeAiCount ? "warning.main" : "text.disabled", animation: activeAiCount ? "legend-spin 2s linear infinite" : "none", "@keyframes legend-spin": { to: { transform: "rotate(360deg)" } }, fontSize: 18 }} />
             <Typography variant="caption" color="text.secondary">
-              {activeAiCount ? `IA trabalhando (${activeAiCount})` : "Nenhuma IA trabalhando"}
+              {`${activeAiCount ? `IA trabalhando (${activeAiCount})` : "Nenhuma IA trabalhando"}${ownerlessCount > 0 ? ` · ${ownerlessCount} sem dono` : ""}`}
             </Typography>
           </Stack>
 

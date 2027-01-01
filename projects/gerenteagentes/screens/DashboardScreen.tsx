@@ -7,9 +7,10 @@
  * Usa api-client (bundle.http) para requisições autenticadas.
  */
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { Box, Chip, Paper, Stack, Typography, Alert, CircularProgress, Grid } from "@mui/material"
+import { Box, Chip, Paper, Stack, Tooltip as MuiTooltip, Typography, Alert, CircularProgress, Grid } from "@mui/material"
 import {
   DashboardRounded,
+  HourglassBottomRounded,
   SmartToyRounded,
   TaskAltRounded,
   PlayCircleRounded,
@@ -38,6 +39,8 @@ interface Tarefa {
   titulo: string
   status: string
   createdAt: string
+  /** Honestidade da execução (ST1/ST2 em tarefas-com-status); 'ownerless' = running sem dono. */
+  runningHonesty?: { state: "running" | "ownerless" | "queue_wait"; reason: string | null; subtaskId?: number } | null
 }
 
 /* ------------------------------------------------------------------ */
@@ -153,7 +156,11 @@ export default function DashboardScreen(): ReactNode {
     const totalProjetos = projetos.length
     const projetosAtivos = projetos.filter((p) => p.ativo).length
     const totalTarefas = tarefas.length
+    // Counter canônico mantido ('running'); ownerless sai do rótulo e é sinalizado à parte.
     const tarefasRunning = tarefas.filter((t) => t.status === "running").length
+    const tarefasOwnerless = tarefas.filter(
+      (t) => t.runningHonesty?.state === "ownerless",
+    ).length
     const tarefasCompleted = tarefas.filter((t) => t.status === "completed").length
     const tarefasFailed = tarefas.filter((t) => t.status === "failed").length
 
@@ -162,6 +169,8 @@ export default function DashboardScreen(): ReactNode {
       projetosAtivos,
       totalTarefas,
       tarefasRunning,
+      /** Running sem lease/sessão ativa (sinalizado à parte do counter canônico). */
+      tarefasOwnerless,
       tarefasCompleted,
       tarefasFailed,
     }
@@ -221,13 +230,16 @@ export default function DashboardScreen(): ReactNode {
           />
         </Grid>
         <Grid size={{ xs: 12, sm: 6, md: 3 }}>
-          <CardResumo
-            titulo="Em Execução"
-            valor={stats.tarefasRunning}
-            icone={<PlayCircleRounded sx={{ fontSize: 32 }} />}
-            cor="warning"
-            testId="resumo-running"
-          />
+          <MuiTooltip title={stats.tarefasOwnerless > 0 ? `${stats.tarefasOwnerless} tarefa(s) rodando sem dono (sem lease/sessão ativa)` : undefined}>
+            <span data-testid="resumo-running" aria-label={`Em Execução${stats.tarefasOwnerless > 0 ? ` · ${stats.tarefasOwnerless} sem dono` : ""}`}>
+              <CardResumo
+                titulo={`Em Execução${stats.tarefasOwnerless > 0 ? ` · ${stats.tarefasOwnerless} sem dono` : ""}`}
+                valor={stats.tarefasRunning}
+                icone={<PlayCircleRounded sx={{ fontSize: 32 }} />}
+                cor="warning"
+              />
+            </span>
+          </MuiTooltip>
         </Grid>
       </Grid>
 
@@ -257,15 +269,29 @@ export default function DashboardScreen(): ReactNode {
                     {tarefa.titulo}
                   </Typography>
                   <Typography variant="caption" color="text.secondary">
-                    Tarefa #{tarefa.id} · Projeto #{tarefa.projetoId}
+                    {`Tarefa #${tarefa.id} · Projeto #${tarefa.projetoId}${tarefa.runningHonesty?.state === "ownerless" ? ` · Sem dono — ${tarefa.runningHonesty.reason ?? "running sem lease nem sessão ativa"}` : ""}`}
                   </Typography>
                 </Box>
-                <Chip
-                  label={STATUS_TAREFA_LABEL[tarefa.status] || tarefa.status}
-                  color={STATUS_CHIP[tarefa.status] || "default"}
-                  size="small"
-                  variant="outlined"
-                />
+                {tarefa.runningHonesty?.state === "ownerless" ? (
+                  /* Ownerless nunca é rotulado 'Em execução': rótulo + motivo no lugar do chip canônico. */
+                  <MuiTooltip title={tarefa.runningHonesty.reason ?? "Sem lease nem sessão ativa — nenhuma IA trabalhando nesta subtarefa."}>
+                    <Chip
+                      data-testid={`ownerless-task-${indice}`}
+                      icon={<HourglassBottomRounded sx={{ fontSize: 16 }} />}
+                      label="Sem dono"
+                      color="warning"
+                      size="small"
+                      variant="outlined"
+                    />
+                  </MuiTooltip>
+                ) : (
+                  <Chip
+                    label={STATUS_TAREFA_LABEL[tarefa.status] || tarefa.status}
+                    color={STATUS_CHIP[tarefa.status] || "default"}
+                    size="small"
+                    variant="outlined"
+                  />
+                )}
               </Paper>
             ))}
           </Stack>
