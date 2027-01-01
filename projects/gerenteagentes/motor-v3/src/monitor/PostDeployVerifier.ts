@@ -25,10 +25,7 @@ import type { OperationLogger, OperationOutcome, OperationPhase } from '../comma
 import type { AnalystConsole } from '../analysis/ConsoleAnalystRunner.js'
 import type { PostDeploySessionTarget } from '../shared/postDeploySessionProbe.js'
 import { isSessionNotFoundError } from '../shared/consoleTransientErrors.js'
-import {
-  isMotorIdleQuery as motorIdlePredicateIsMotorIdleQuery,
-  postDeployRequiresIdleQuery as sharedPostDeployRequiresIdleQuery,
-} from '../shared/motorIdlePredicate.js'
+import { resolvePostDeployGate } from '../shared/motorIdlePredicate.js'
 
 /**
  * deploy_kind do projeto — espelha o ENUM de projeto_motor_config.deploy_kind
@@ -6188,29 +6185,26 @@ export class PostDeployVerifier {
   }
 
   /**
-   * Gate pipeline_idle (task-p2-1385/2465): flag reversível SEM deploy,
-   * lida da fonte ÚNICA compartilhada (`postDeployRequiresIdleQuery` /
-   * `POST_DEPLOY_REQUIRE_IDLE_FLAG_KEY` em src/shared/motorIdlePredicate.ts —
-   * o SQL literal da chave vive ONLY lá). Semântica preservada bit-a-bit do
-   * reader histórico: ausente ⇒ LIGADO por default (fail-safe — comportamento
-   * novo é o padrão); false/0/'false'/'0' ⇒ DESLIGADO (comportamento
-   * histórico). Falha de leitura NUNCA trava o claim: assume ligado e segue
-   * para a checagem do predicado canônico.
+   * O pipeline está em repouso para o pós-deploy?
    *
-   * task-p2-1401 subtarefa: delega à fonte ÚNICA compartilhada
-   * (`postDeployRequiresIdleQuery` em src/shared/motorIdlePredicate.ts), que é
-   * também consumida pelo PostDeployYieldReconciler — a mesma decisão vale para
-   * o gate de início E para a lane de pausa do pós-deploy. Sem SQL duplicado.
+   * Consome o RESOLVER ÚNICO `resolvePostDeployGate` (src/shared/
+   * motorIdlePredicate.ts — consolidado 2026-12-31, classe "gate corrigido num
+   * ponto, irmãos esquecidos"), a MESMA fonte canônica que alimenta o card
+   * Pós Deploy do Mapa de agentes (`WorkerActivity.readPostDeployActivity`) e,
+   * por composição da mesma flag+predicado, a lane de pausa do
+   * `PostDeployYieldReconciler`: decisão única entre card e gate. Semântica
+   * preservada bit-a-bit:
+   *   • flag DESLIGADA ⇒ true ('flag_off' — segue sem esperar);
+   *   • ligada + repouso ⇒ true ('idle');
+   *   • ligada + ativo ⇒ false ('pipeline_active' — adiamento
+   *     postdeploy_pipeline_busy handled pelo chamador);
+   *   • erro da consulta canônica ⇒ fail-open true com console.warn (o resolver
+   *     só captura internamente a leitura da flag; o wrapper mantém o fail-open
+   *     deste consumidor).
    */
-  private async postDeployRequiresIdleFlagEnabled(): Promise<boolean> {
-    return sharedPostDeployRequiresIdleQuery(this.pool)
-  }
-
-  /** O pipeline está em repouso para o pós-deploy? Predicado canônico compartilhado com DeployRepository.isMotorIdle(). */
   private async pipelineIsIdleForPostDeploy(): Promise<boolean> {
     try {
-      if (!await this.postDeployRequiresIdleFlagEnabled()) return true // Gate desligado ⇒ comportamento histórico.
-      return await motorIdlePredicateIsMotorIdleQuery(this.pool)
+      return (await resolvePostDeployGate(this.pool)).active
     } catch (error) {
       // Falha na consulta NUNCA trava o claim — comportamento histórico (fail-open), mesmo padrão da lane/sessão gate.
       console.warn('[PostDeployVerifier] Gate pipeline_idle indisponível (falha na consulta):', error instanceof Error ? error.message : String(error))
