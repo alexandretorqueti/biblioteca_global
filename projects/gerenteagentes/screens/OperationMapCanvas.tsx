@@ -35,7 +35,7 @@ import {
   Typography,
 } from "@mui/material"
 import { deriveTaskPriority, estacoesFuncionalidades, type Prioridade, type TipoFuncionalidadeResumo } from "./taskFlowHelpers"
-import { capacityWaitMessage, type FiltrosMapa, type FlowTask, type MotorActivity } from "./TaskFlowMap"
+import { capacityWaitMessage, isOwnerlessRunning, ownerlessReason, type FiltrosMapa, type FlowTask, type MotorActivity } from "./TaskFlowMap"
 import { DEFAULT_TIMEZONE, formatarDataHora } from "../src/shared/timezone"
 import {
   COCKPIT_RADAR,
@@ -326,7 +326,8 @@ export default function OperationMapCanvas({ tarefas, funcionalidades = [], sele
     const selected = task.id === selectedTaskId
     const stage = cockpitStageForStatus(task.status)
     const token = cockpitStageToken(stage)
-    const live = liveSet.has(String(task.id)) && task.status !== "paused"
+    // Sem dono (running sem lease/sessão) não pulsa nem conta como atividade viva.
+    const live = liveSet.has(String(task.id)) && task.status !== "paused" && !isOwnerlessRunning(task)
     // Pausa é fato da tarefa, não da estação (task-p2-1371/4): o badge da bolinha
     // segue `pausada` (derivada de pausedAt) OU status 'paused', e reflete o estado
     // otimista aplicado no clique (subtarefas 3/R4) porque a lista é atualizada já.
@@ -339,7 +340,7 @@ export default function OperationMapCanvas({ tarefas, funcionalidades = [], sele
       ...(selected ? cockpitOrbSelectedSx() : null),
       "&:hover": { background: token.orbBackgroundHover ?? token.orbBackground, transform: "scale(1.05)" },
     }
-    return <Tooltip title={<Box><Typography variant="caption" display="block" fontWeight={700}>#{task.id} {task.titulo}</Typography><Typography variant="caption" display="block">{station.label} · Projeto {task.projetoNome ?? task.projetoId}</Typography>{task.capacityWait && <Typography variant="caption" display="block" fontWeight={700} data-testid={`operation-map-task-capacity-wait-tooltip-${task.id}`}>{capacityWaitMessage(task.capacityWait)}</Typography>}{taPausada && <Typography variant="caption" display="block" fontWeight={700} data-testid={`operation-map-task-paused-tooltip-${task.id}`}>{pausadaDesde ? `Pausada desde ${pausadaDesde}` : "Tarefa pausada"}</Typography>}</Box>} arrow>
+    return <Tooltip title={<Box><Typography variant="caption" display="block" fontWeight={700}>#{task.id} {task.titulo}</Typography><Typography variant="caption" display="block">{station.label} · Projeto {task.projetoNome ?? task.projetoId}</Typography>{task.capacityWait && <Typography variant="caption" display="block" fontWeight={700} data-testid={`operation-map-task-capacity-wait-tooltip-${task.id}`}>{capacityWaitMessage(task.capacityWait)}</Typography>}{isOwnerlessRunning(task) && <Typography variant="caption" display="block" fontWeight={700} data-testid={`operation-map-task-ownerless-tooltip-${task.id}`}>Sem dono · {ownerlessReason(task)}</Typography>}{taPausada && <Typography variant="caption" display="block" fontWeight={700} data-testid={`operation-map-task-paused-tooltip-${task.id}`}>{pausadaDesde ? `Pausada desde ${pausadaDesde}` : "Tarefa pausada"}</Typography>}</Box>} arrow>
       <IconButton ref={(element: HTMLButtonElement | null) => {
         if (!element) return
         markerElementsRef.current.set(task.id, element)
@@ -349,6 +350,12 @@ export default function OperationMapCanvas({ tarefas, funcionalidades = [], sele
           {/* Aguardando capacidade: ampulheta + número convivem — o marcador nunca perde o identificador (tarefa 1039). */}
           {task.capacityWait ? (
             <Box component="span" data-testid={`operation-map-task-capacity-wait-${task.id}`} aria-label="Aguardando capacidade" sx={{ display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 0.125 }}>
+              <HourglassBottomRounded sx={{ fontSize: 11, color: "inherit" }} />
+              <Typography component="span" sx={{ fontSize: 9, fontWeight: 700, lineHeight: 1, color: "inherit", userSelect: "none", whiteSpace: "nowrap" }}>{label}</Typography>
+            </Box>
+          ) : isOwnerlessRunning(task) ? (
+            /* Sem dono (running sem lease/sessão): ampulheta + número convivem — o marcador nunca perde o identificador. */
+            <Box component="span" data-testid={`operation-map-task-ownerless-${task.id}`} aria-label="Sem dono" title={ownerlessReason(task)} sx={{ display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 0.125 }}>
               <HourglassBottomRounded sx={{ fontSize: 11, color: "inherit" }} />
               <Typography component="span" sx={{ fontSize: 9, fontWeight: 700, lineHeight: 1, color: "inherit", userSelect: "none", whiteSpace: "nowrap" }}>{label}</Typography>
             </Box>
@@ -389,11 +396,15 @@ export default function OperationMapCanvas({ tarefas, funcionalidades = [], sele
   const RadarListItem = ({ task }: { task: FlowTask }) => {
     const selected = task.id === selectedTaskId
     const stage = cockpitStageForStatus(task.status)
-    const live = liveSet.has(String(task.id)) && task.status !== "paused"
+    // Sem dono não pulsa nem conta como atividade viva na lista do radar.
+    const live = liveSet.has(String(task.id)) && task.status !== "paused" && !isOwnerlessRunning(task)
     const total = task.progresso?.total ?? 0
     const progress = total > 0 ? Math.min(100, Math.round((task.progresso!.verified / total) * 100)) : 50
     const station = taskStation(task)
-    const statusLine = task.status === "paused" ? "Pausada" : task.capacityWait ? capacityWaitMessage(task.capacityWait) : station.label
+    const ownerless = isOwnerlessRunning(task)
+    const statusLine = ownerless
+      ? `Sem dono · ${ownerlessReason(task)}`
+      : task.status === "paused" ? "Pausada" : task.capacityWait ? capacityWaitMessage(task.capacityWait) : station.label
     return <ButtonBase onClick={() => onSelectTask(task.id)} aria-label={`Abrir tarefa ${task.id}: ${task.titulo}`} data-testid={`operation-map-task-${task.id}`} data-stage={stage} data-live={live ? "true" : "false"} sx={{ display: "block", width: "100%", textAlign: "left", p: 1.5, borderRadius: 2, border: `1px solid ${selected ? COCKPIT_RADAR.listItem.borderSelected : COCKPIT_RADAR.listItem.border}`, bgcolor: selected ? COCKPIT_RADAR.listItem.backgroundSelected : COCKPIT_RADAR.listItem.background, transition: "background-color 150ms ease, border-color 150ms ease", "&:hover": { bgcolor: COCKPIT_RADAR.listItem.hoverBackground } }}>
       <Stack spacing={.5}>
         <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={1}>
