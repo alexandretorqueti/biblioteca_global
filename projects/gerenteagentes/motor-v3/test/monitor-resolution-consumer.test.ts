@@ -537,6 +537,12 @@ describe('MonitorResolutionConsumer — contagem honesta de reuso (subtarefa 2)'
     // Sem dupla contagem: a resolução da descoberta continua cobrindo só ela mesma; nenhum segundo UPDATE de contador.
     const counters = env.queries.filter(q => q.sql.includes('resolved_count = resolved_count + 1'))
     expect(counters).toHaveLength(1)
+
+    // Subtarefa corretiva pós-deploy (decisão antecipada): no caminho de reuso NENHUMA query do
+    // registerResolution é emitida — nem INSERT INTO motor_error_solutions (linha espúria), nem o
+    // SELECT por assinatura, nem UPDATE de outra classe. O único incremento vem do recordReapplicationCount acima.
+    expect(env.queries.some(q => q.sql.includes('INSERT INTO motor_error_solutions'))).toBe(false)
+    expect(env.queries.some(q => q.sql.includes('SELECT id, resolved_count FROM motor_error_solutions'))).toBe(false)
   })
 
   it('segunda entrega do MESMO block_event_id nao conta duas vezes', async () => {

@@ -377,6 +377,12 @@ describe('MonitorResolutionConsumer — integração com o catálogo de soluçõ
     expect(Object.keys(recorded!.payload as Record<string, unknown>).sort()).toEqual(['signature', 'solutionId', 'usedExisting'])
     // Application carrega a referência ao id indicado no veredito.
     expect(String(env.applications[0].note)).toContain('solucao_utilizada_id=7')
+
+    // Subtarefa corretiva pós-deploy (decisão antecipada): o reuso não registra nada novo —
+    // nenhuma linha espúria é criada; o único incremento de resolved_count vem do
+    // recordReapplicationCount na linha reaplicada (#7: 3 → 4), exatamente +1 por bloqueio.
+    expect(env.solutions).toHaveLength(1)
+    expect(env.solutions[0]).toMatchObject({ id: 7, resolved_count: 4 })
   })
 
   it('exceção forçada no catálogo não impede TASK_UNBLOCKED nem o resolved_at', async () => {
