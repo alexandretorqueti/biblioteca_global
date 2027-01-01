@@ -385,6 +385,53 @@ describe('MonitorResolutionConsumer — integração com o catálogo de soluçõ
     expect(env.solutions[0]).toMatchObject({ id: 7, resolved_count: 4 })
   })
 
+  it('reuso com assinatura DIFERENTE da linha usedSolutionId (caso real #25/#worker_exhausted): catálogo inalterado e só a reaplicada incrementa (+1)', async () => {
+    // Assinatura determinística da classe do BLOQUEIO atual — deliberadamente distinta
+    // da assinatura guardada na linha reaplicada. Em produção essa divergência existe:
+    // ex.: bloqueio `worker_exhausted`/`subtask_terminal_failure` reusando solução #25
+    // (`development_completion_protocol_exhausted`) ou `deploy_failed` reusando #3 vs #24.
+    const assinaturaBloqueioAtual = computeStableErrorSignature({ category: BLOCKER_ROW.block_reason, blockReason: BLOCKER_ROW.block_reason, text: 'nenhum material reconhecível de run' })
+    const env = buildEnvironment({
+      catalogRows: [
+        catalogRow({ id: 7, error_signature: 's'.repeat(40), resolved_count: 3 }),
+        catalogRow({ id: 24, error_signature: assinaturaBloqueioAtual, resolved_count: 5 }),
+      ],
+    })
+    env.executeTask.mockResolvedValueOnce({
+      success: true, attempts: 1, model: 'gpt-5.6-sol',
+      response: [
+        'STATUS: RESOLVIDO',
+        'ORIGEM: MOTOR',
+        'ERRO_RESUMIDO: falha nova com texto não-classificável',
+        'SOLUCAO_RESUMIDA: reaplicar a solução indicada no veredito',
+        'SOLUCAO_UTILIZADA_ID: 7',
+      ].join('\n'),
+    } as never)
+
+    await env.consumer.handle(blockedMessage())
+
+    // Critério central do Finding (b): o catálogo NÃO ganha linha espúria — um upsert por
+    // assinatura divergente criaria uma terceira linha ou incrementaria #24.
+    expect(env.solutions).toHaveLength(2)
+    // A linha reaplicada é quem sobe exatamente +1 (3 → 4); nenhuma outra classe se move.
+    const reaplicada = env.solutions.find(row => row.id === 7)!
+    const outraClasse = env.solutions.find(row => row.id === 24)!
+    expect(reaplicada.resolved_count).toBe(4)
+    expect(outraClasse.resolved_count).toBe(5)
+
+    // Trilha de auditoria: nenhum INSERT/UPDATE do registro (registerResolution é pulado
+    // quando usedSolutionId resolve para linha existente); o único UPDATE de resolved_count
+    // toca a própria reaplicada (#7), nunca a assinatura da resolução atual (#24).
+    expect(env.queries.some(q => q.sql.includes('INSERT INTO motor_error_solutions'))).toBe(false)
+    const updatesContagem = env.queries.filter(q => q.sql.includes('UPDATE motor_error_solutions') && q.params.at(-1) !== undefined)
+      .map(q => Number(q.params.at(-1)))
+    expect(updatesContagem.every(id => id === 7)).toBe(true)
+
+    // Aplicação íntegra no caminho de reuso, com trilha do bloqueio que motivou o reuso.
+    expect(env.applications).toHaveLength(1)
+    expect(env.applications[0]).toMatchObject({ solution_id: 7, used_existing: 1, applied_block_event_id: BLOCKER_ROW.id })
+  })
+
   it('exceção forçada no catálogo não impede TASK_UNBLOCKED nem o resolved_at', async () => {
     const boom = {
       lookupSimilar: vi.fn(async () => { throw new Error('catalogo fora do ar') }),
