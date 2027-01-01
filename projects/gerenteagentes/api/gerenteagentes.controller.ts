@@ -9,6 +9,8 @@ import {
   ParseIntPipe,
   UseGuards,
   Inject,
+  Headers,
+  Logger,
   BadRequestException,
 } from '@nestjs/common';
 import { JwtAuthGuard } from '../../../apps/api/src/common/guards/jwt-auth.guard';
@@ -1058,9 +1060,30 @@ export class GerenteAgentesController {
   setPlanReviewConfig(
     @Param('projectKey') projectKey: string,
     @Body() body: { planReviewEnabled?: unknown },
+    @Headers('content-type') contentType?: string,
   ) {
-    if (!body || typeof body !== 'object' || !('planReviewEnabled' in body)) {
-      throw new BadRequestException('Body inválido — esperado { planReviewEnabled: boolean }');
+    if (!body || typeof body !== 'object' || Array.isArray(body) || !('planReviewEnabled' in body)) {
+      const recebido =
+        body === undefined || body === null
+          ? 'vazio'
+          : Array.isArray(body)
+            ? 'array'
+            : typeof body !== 'object'
+              ? `tipo=${typeof body}`
+              : (() => {
+                  const keys = Object.keys(body);
+                  return keys.length === 0 ? 'vazio' : `keys=[${keys.join(',')}]`;
+                })();
+      const hasJsonContentType =
+        typeof contentType === 'string' && contentType.toLowerCase().includes('application/json');
+      const warnMsg = `PUT plan-review-config rejeitado projectKey=${projectKey} recebido=${recebido} jsonContentType=${hasJsonContentType}`.slice(
+        0,
+        200,
+      );
+      Logger.warn(warnMsg, GerenteAgentesController.name);
+      throw new BadRequestException(
+        `Body inválido — esperado { planReviewEnabled: boolean }; recebido: ${recebido}`,
+      );
     }
     return this.service.setPlanReviewConfig(this.projectKeyOuErro(projectKey), body.planReviewEnabled);
   }
