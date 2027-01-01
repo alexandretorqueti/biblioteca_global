@@ -4067,10 +4067,23 @@ export class GerenteAgentesService {
 
     if (!verificacao.emProducao) {
       const faltantes = Array.isArray(verificacao.faltantes)
-        ? (verificacao.faltantes as Array<{ arquivo?: string; commit?: string; motivo?: string }>)
-            .filter(f => f && typeof f === 'object' && typeof f.motivo === 'string')
-            .slice(0, 12)
-            .map(f => `${f.arquivo || f.commit || '-'}: ${String(f.motivo ?? '').trim()}`.replace(/\s+$/, ''))
+        ? (() => {
+            // task-1447 subtarefa 1: deduplicar por arquivo|commit|motivo (primeira
+            // ocorrência) ANTES do slice — o motor já deduplica desde cacca72d, mas a
+            // API consome qualquer versão e a mensagem ficava repetida (incidente
+            // confirm-deploy 4× "package.json: conteúdo diverge do ref de produção").
+            const vistos = new Set<string>();
+            return (verificacao.faltantes as Array<{ arquivo?: string; commit?: string; motivo?: string }>)
+              .filter(f => f && typeof f === 'object' && typeof f.motivo === 'string')
+              .filter(f => {
+                const chave = `${f.arquivo ?? ''}|${f.commit ?? ''}|${f.motivo ?? ''}`;
+                if (vistos.has(chave)) return false;
+                vistos.add(chave);
+                return true;
+              })
+              .slice(0, 12)
+              .map(f => `${f.arquivo || f.commit || '-'}: ${String(f.motivo ?? '').trim()}`.replace(/\s+$/, ''));
+          })()
         : [];
       const resumoFaltantes = faltantes.length > 0 ? ` — faltantes: ${faltantes.join('; ')}` : '';
       throw new BadRequestException(`Tarefa ainda não deployada${resumoFaltantes}`);

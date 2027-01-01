@@ -1146,6 +1146,32 @@ export class SubtaskExecutionConsumer {
     return this.runGit(cwd, ['rev-parse', 'HEAD'])
   }
 
+  /**
+   * Marco-base durável para a recuperação com fallback de contextos
+   * (tarefa 1425 / subtarefa 2599): `tarefa_contextos_execucao` não guarda
+   * commit, então a única fonte determinística é `git merge-base` entre a
+   * branch da subtarefa e a branch base (local, depois remota). Falha de git
+   * ou detached HEAD → null — a guarda canônica mantém o erro original;
+   * nunca se inventa um commit.
+   */
+  private async resolveRecoveryBaseCommit(worktreePath: string | null, baseBranch: string): Promise<string | null> {
+    if (!worktreePath || !baseBranch) return null
+    try {
+      const repoRoot = await this.gitTopLevel(worktreePath)
+      const branch = await this.gitCurrentBranch(worktreePath)
+      if (!branch || branch === 'HEAD') return null
+      for (const baseRef of [baseBranch, `origin/${baseBranch}`]) {
+        try {
+          const out = await this.runGit(repoRoot, ['merge-base', baseRef, branch])
+          if (out) return out
+        } catch { /* ref inexistente → tenta a próxima */ }
+      }
+      return null
+    } catch {
+      return null
+    }
+  }
+
   /** Raiz absoluta do repositório git que contém `cwd` (fallback: o próprio cwd). */
   private async gitTopLevel(cwd: string): Promise<string> {
     try {
@@ -1242,7 +1268,48 @@ export class SubtaskExecutionConsumer {
     baselineRunId?: number
   }): Promise<void> {
     const subtaskId = Number(input.message.payload.subtaskId)
-    const execution = await this.repository.getExecutionContext(input.message.taskId, subtaskId)
+    const operationId = randomUUID()
+    // Rota canônica de recuperação (tarefa 1425): quando subtarefas.workspace_*
+    // está NULL mas o vínculo durável existe em tarefa_contextos_execucao,
+    // resolve o worktree por lá. Fallback EXCLUSIVO da recuperação — claim
+    // normal e verificação seguem com getExecutionContext sem fallback.
+    let execution = await this.repository.getExecutionContext(input.message.taskId, subtaskId)
+    if (
+      execution && !execution.workspacePath && !execution.workspaceBranch && !execution.workspaceBaseCommit &&
+      typeof (this.repository as { getRecoveryWorkspaceFallback?: unknown }).getRecoveryWorkspaceFallback === 'function'
+    ) {
+      type RecoveryRepositoryPort = {
+        getRecoveryWorkspaceFallback: (taskId: string, subtaskId: number) => Promise<{ sourceContextId: number; worktreePath: string | null; branchName: string | null } | null>
+      }
+      const fallback = await (this.repository as RecoveryRepositoryPort).getRecoveryWorkspaceFallback(input.message.taskId, subtaskId)
+      if (fallback?.worktreePath || fallback?.branchName) {
+        // Nunca inventar valores: cada campo cai só quando NULL em subtarefas.
+        // O marco-base não vive em tarefa_contextos_execucao; sua única fonte
+        // determinística é o merge-base entre a branch da subtarefa e a branch
+        // base (resolveRecoveryBaseCommit). Sem path nem base derivável, a
+        // guarda canônica abaixo mantém o erro `sem worktree persistido`.
+        const resolvedBaseCommit =
+          execution.workspaceBaseCommit
+          ?? (fallback as { baseCommit?: string | null }).baseCommit
+          ?? await this.resolveRecoveryBaseCommit(
+            fallback.worktreePath ?? execution.workspacePath,
+            execution.baseBranch,
+          )
+        execution = {
+          ...execution,
+          workspacePath: execution.workspacePath ?? fallback.worktreePath ?? null,
+          workspaceBranch: execution.workspaceBranch ?? fallback.branchName ?? null,
+          workspaceBaseCommit: resolvedBaseCommit,
+        }
+        // A origem do fallback vai no campo aberto `result` (JSON livre) — sem
+        // mudança de schema nem migration para metadado novo.
+        await this.log(operationId, 0, input.message, {
+          phase: 'received', outcome: 'executed', subtaskId,
+          reasonCode: 'development_session_recovered_workspace_fallback',
+          result: { sourceContextId: fallback.sourceContextId },
+        })
+      }
+    }
     if (!execution) return
     this.validateContext(execution)
     if (!execution.workspacePath || !execution.workspaceBranch || !execution.workspaceBaseCommit) {
@@ -1280,7 +1347,6 @@ export class SubtaskExecutionConsumer {
       logger: console,
     }
     const noCode = ['analysis', 'no_code_change', 'external_operation'].includes(execution.completionKind ?? '')
-    const operationId = randomUUID()
     await this.log(operationId, 1, input.message, {
       phase: 'received', outcome: 'executed', subtaskId, reasonCode: 'development_session_recovered',
     })
