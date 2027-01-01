@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { Pool } from 'mysql2/promise'
 import {
   createScratchDatabase,
@@ -15,6 +15,7 @@ import {
   LANE_FULL_PREFIX,
 } from '../src/monitor/PostDeployVerifier.js'
 import { MySqlOperationLogger } from '../src/commands/OperationLogger.js'
+import { MySqlTaskEventRecorder, type TaskEventSink } from '../src/coordinator/TaskEventRecorder.js'
 import type { QueueMessage } from '../src/queue/index.js'
 
 /**
@@ -55,6 +56,35 @@ function createMessage(batchId: string, overrides?: Partial<QueueMessage>): Queu
   }
 }
 
+type RecordedLaneCall = {
+  taskId: string
+  evento: string
+  ator?: string
+  payload?: Record<string, unknown> | null
+}
+
+/**
+ * Spy que DELEGA para o MySqlTaskEventRecorder REAL contra o MySQL de teste.
+ * O mock anterior (`{ record: vi.fn(...) }`) descartava a chamada e validava
+ * apenas o argumento `'batch:<id>'`, mascarando o defeito de produção:
+ * `INSERT INTO tarefa_eventos ... SELECT ... FROM tarefas WHERE external_id=?`
+ * casa por external_id/id em `tarefas` — com `'batch:<id>'` gravava 0 linhas
+ * SEM lançar erro (finding da correção pós-deploy postdeploy_lane_stuck).
+ */
+function createDelegatingSink(pool: Pool): { sink: TaskEventSink; calls: RecordedLaneCall[] } {
+  const recorder = new MySqlTaskEventRecorder(pool)
+  const calls: RecordedLaneCall[] = []
+  return {
+    calls,
+    sink: {
+      async record(taskId, evento, ator, payload) {
+        calls.push({ taskId, evento, ator, payload })
+        await recorder.record(taskId, evento, ator ?? 'motor', payload ?? null)
+      },
+    },
+  }
+}
+
 /**
  * Assinatura posicional do construtor (documentada nos testes irmãos):
  * pool, worker, prompts, events, notifier, logger, timeoutMs, maxRetries,
@@ -89,6 +119,8 @@ describe('subtarefa 3 — produtor de postdeploy_lane_stuck na exaustão do back
   let env: MotorMySqlEnv
   let scratch: { database: string; admin: import('mysql2/promise').Connection } | null = null
   let pool: Pool
+  /** Tarefa REAL usada pelos leases vivos das auditorias (motor_active_executions). */
+  const LEASE_TAREFA_ID = 1
 
   beforeAll(async () => {
     env = resolveMotorMySqlEnv()
@@ -129,6 +161,24 @@ describe('subtarefa 3 — produtor de postdeploy_lane_stuck na exaustão do back
       PRIMARY KEY (\`id\`),
       UNIQUE KEY \`motor_operation_log_sequence_unique\` (\`operation_id\`,\`sequence\`)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`)
+    // tarefa_eventos (migration 0047 — trilha imutável de eventos de tarefa):
+    // criada aqui porque o MySqlTaskEventRecorder REAL grava nela e o finding
+    // exige comprovar persistência real (não mais mock que descarta a chamada).
+    await pool.query(
+      `CREATE TABLE IF NOT EXISTS \`tarefa_eventos\` (
+      \`id\` bigint unsigned NOT NULL AUTO_INCREMENT,
+      \`tarefa_id\` bigint unsigned NULL,
+      \`tarefa_external_id\` varchar(64) NULL,
+      \`evento\` varchar(40) NOT NULL,
+      \`ator\` varchar(255) NOT NULL,
+      \`origem\` varchar(40) NOT NULL,
+      \`payload\` json NULL,
+      \`created_at\` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (\`id\`),
+      KEY \`tarefa_eventos_tarefa_idx\` (\`tarefa_id\`),
+      KEY \`tarefa_eventos_external_idx\` (\`tarefa_external_id\`),
+      KEY \`tarefa_eventos_created_idx\` (\`created_at\`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`)
     // Teto explícito ≥300s (padrão canônico): CREATE DATABASE scratch + schema
     // sob carga do gate (MySQL compartilhado) estoura o hookTimeout global.
   }, 300_000)
@@ -142,9 +192,74 @@ describe('subtarefa 3 — produtor de postdeploy_lane_stuck na exaustão do back
   async function insertLiveLease(executionId: string): Promise<void> {
     await pool.query(
       `INSERT INTO motor_active_executions (execution_id, tarefa_id, subtarefa_id, phase, provider, model, started_at, heartbeat_at, expires_at)
-       VALUES (?, 1, NULL, 'postdeploy_monitor', 'vllm', 'test-model', NOW(), NOW(), DATE_ADD(NOW(), INTERVAL 20 MINUTE))`,
-      [executionId],
+       VALUES (?, ?, NULL, 'postdeploy_monitor', 'vllm', 'test-model', NOW(), NOW(), DATE_ADD(NOW(), INTERVAL 20 MINUTE))`,
+      [executionId, LEASE_TAREFA_ID],
     )
+  }
+
+  const BATCH_EXTERNAL_IDS = new Set<string>()
+
+  /** Espelha produção: tarefa REAL do batch + vínculo deploy_requests→tarefas. */
+  async function seedBatchTask(batchId: string): Promise<number> {
+    await pool.query(`DELETE FROM deploy_requests WHERE batch_id = ?`, [batchId])
+    await pool.query(
+      `INSERT INTO tarefas (projeto_id, titulo, external_id) VALUES (640, ?, ?)`,
+      [`tarefa-postdeploy-${batchId}`, `${batchId}:task`],
+    )
+    const [[row]] = await pool.query<Array<{ id: number }>>(
+      `SELECT id FROM tarefas WHERE external_id = ? LIMIT 1`,
+      [`${batchId}:task`],
+    )
+    const taskId = Number(row!.id)
+    await pool.query(
+      `INSERT INTO deploy_requests (tarefa_id, repo_path, requested_commit, base_branch, status, batch_id)
+       VALUES (?, '/repo/test', 'abc1234', 'main', 'succeeded', ?)`,
+      [taskId, batchId],
+    )
+    BATCH_EXTERNAL_IDS.add(`${batchId}:task`)
+    return taskId
+  }
+
+  /** Limpa tarefa + vínculo do batch (eventos caem em cascata pelo FK lógico). */
+  async function cleanupBatchTask(batchId: string): Promise<void> {
+    for (const externalId of [...BATCH_EXTERNAL_IDS]) {
+      if (!externalId.startsWith(`${batchId}:`)) continue
+      const [[t]] = await pool.query<Array<{ id: number }>>('SELECT id FROM tarefas WHERE external_id = ?', [externalId])
+      if (t != null) await pool.query(`DELETE FROM tarefa_eventos WHERE tarefa_id = ?`, [Number(t.id)])
+      BATCH_EXTERNAL_IDS.delete(externalId)
+    }
+    await pool.query(`DELETE FROM deploy_requests WHERE batch_id = ?`, [batchId])
+    await pool.query(`DELETE FROM tarefas WHERE external_id LIKE ?`, [`${batchId}:%`])
+  }
+
+  type TarefaEventoRow = { tarefa_id: number; evento: string; payload?: Record<string, unknown> | null }
+
+  /** Linhas REALMENTE persistidas em tarefa_eventos para a tarefa do batch. */
+  async function readTarefaEventos(taskExternalId: string, evento?: string): Promise<TarefaEventoRow[]> {
+    const params: unknown[] = [taskExternalId]
+    let where = `te.tarefa_external_id = ?`
+    if (evento !== undefined) {
+      where += ' AND te.evento = ?'
+      params.push(evento)
+    }
+    const [rows] = await pool.query<Array<{
+      tarefa_id: number | string; evento: string; payload_json: unknown
+    }>>(
+      `SELECT te.tarefa_id, te.evento,
+              CASE WHEN JSON_VALID(te.payload) THEN CAST(te.payload AS JSON) ELSE NULL END AS payload_json
+         FROM tarefa_eventos te
+         JOIN tarefas t ON t.id = te.tarefa_id
+        WHERE ${where}
+        ORDER BY te.id ASC`,
+      params,
+    )
+    const parsed = rows.map(r => {
+      let payload: Record<string, unknown> | null = null
+      if (typeof r.payload_json === 'string') payload = JSON.parse(r.payload_json) as Record<string, unknown>
+      else if (r.payload_json != null && typeof r.payload_json === 'object') payload = r.payload_json as Record<string, unknown>
+      return { tarefa_id: Number(r.tarefa_id), evento: r.evento, payload }
+    })
+    return parsed
   }
 
   async function readDeferredRows(pattern: string): Promise<Array<{
@@ -195,11 +310,12 @@ describe('subtarefa 3 — produtor de postdeploy_lane_stuck na exaustão do back
     await pool.query(`DELETE FROM motor_outbox`)
     await pool.query(`DELETE FROM motor_operation_log`)
     await pool.query(`DELETE FROM motor_postdeploy_verifications WHERE batch_id = ?`, [batchId])
+    await seedBatchTask(batchId)
     await insertLiveLease('lease-stuck-1')
 
-    const events = { record: vi.fn(async () => undefined) }
+    const sink = createDelegatingSink(pool)
     // base 1s, teto 2s: step 1 → 1s (não exausto); step ≥ 2 → 2s (exausto).
-    const verifier = new PostDeployVerifier(...verifierArgs(pool, 1_000, 2_000, events))
+    const verifier = new PostDeployVerifier(...verifierArgs(pool, 1_000, 2_000, sink.sink))
 
     const CYCLES = 8
     let current = createMessage(batchId, { executionId: 'exec-stuck-1' })
@@ -222,8 +338,7 @@ describe('subtarefa 3 — produtor de postdeploy_lane_stuck na exaustão do back
       expect(Number(row.defer_count), `ciclo ${cycle}: defer_count = step-1`).toBe(cycle - 1)
       current = await feedBackDeferredRow(current, row)
 
-      const stuckCalls = (events.record as ReturnType<typeof vi.fn>).mock.calls
-        .filter(call => call[1] === 'postdeploy_lane_stuck')
+      const stuckCalls = sink.calls.filter(call => call.evento === 'postdeploy_lane_stuck')
       const stuckLogs = (await laneFullLogRows()).filter(r => asResult(r).transition === 'lane_stuck')
       if (cycle < 2) {
         // Antes da exaustão: nada de stuck.
@@ -249,11 +364,21 @@ describe('subtarefa 3 — produtor de postdeploy_lane_stuck na exaustão do back
     expect(finalRows[0]!.delay_sec).toBeGreaterThanOrEqual(1)
     expect(finalRows[0]!.delay_sec).toBeLessThanOrEqual(7)
 
-    // Payload do evento canônico (tarefa do batch).
-    const stuckCall = (events.record as ReturnType<typeof vi.fn>).mock.calls
-      .find(call => call[1] === 'postdeploy_lane_stuck')!
-    expect(stuckCall[0]).toBe(`batch:${batchId}`)
-    const stuckPayload = stuckCall[3] as Record<string, unknown>
+    // Asserção central: persistência REAL em tarefa_eventos — o evento de stuck
+    // existe vinculado ao tarefa_id da tarefa REAL do batch (não mais o
+    // identificador fantasma 'batch:<id>', que gravava 0 linhas silenciosamente).
+    const taskExternalId = `${batchId}:task`
+    const [stuckRows] = await pool.query<Array<{ n: number }>>(
+      `SELECT COUNT(*) AS n FROM tarefa_eventos te JOIN tarefas t ON t.id = te.tarefa_id
+        WHERE t.external_id = ? AND te.evento = 'postdeploy_lane_stuck'`,
+      [taskExternalId],
+    )
+    expect(Number(stuckRows![0]!.n), 'evento postdeploy_lane_stuck PERSISTIDO na tarefa real').toBe(1)
+
+    // Payload do evento canônico (tarefa do batch) — spy delegante + payload gravado.
+    const stuckCall = sink.calls.find(call => call.evento === 'postdeploy_lane_stuck')!
+    expect(stuckCall.taskId).not.toBe(`batch:${batchId}`)
+    const stuckPayload = stuckCall.payload as Record<string, unknown>
     expect(Number(stuckPayload.deferCount)).toBe(2)
     expect(Number(stuckPayload.capMs)).toBe(2_000)
     expect(Number(stuckPayload.delayMs)).toBe(2_000)
@@ -261,10 +386,10 @@ describe('subtarefa 3 — produtor de postdeploy_lane_stuck na exaustão do back
     // O gating histórico continua: eventos 'postdeploy_lane_full' apenas em
     // passos visíveis (potências de 2: 1,2,4,8) — o anúncio extra de stuck não
     // contamina o dedupe por nível.
-    const laneFullCalls = (events.record as ReturnType<typeof vi.fn>).mock.calls
-      .filter(call => call[1] === 'postdeploy_lane_full')
-    expect(laneFullCalls.map(call => Number((call[3] as { deferCount: number }).deferCount))).toEqual([1, 2, 4, 8])
+    const laneFullCalls = sink.calls.filter(call => call.evento === 'postdeploy_lane_full')
+    expect(laneFullCalls.map(call => Number((call.payload as { deferCount: number }).deferCount))).toEqual([1, 2, 4, 8])
 
+    await cleanupBatchTask(batchId)
     await pool.query(`DELETE FROM motor_active_executions WHERE execution_id = 'lease-stuck-1'`)
     await pool.query(`DELETE FROM motor_outbox`)
     await pool.query(`DELETE FROM motor_operation_log`)
@@ -276,6 +401,7 @@ describe('subtarefa 3 — produtor de postdeploy_lane_stuck na exaustão do back
     await pool.query(`DELETE FROM motor_outbox`)
     await pool.query(`DELETE FROM motor_operation_log`)
     await pool.query(`DELETE FROM motor_postdeploy_verifications WHERE batch_id = ?`, [batchId])
+    await seedBatchTask(batchId)
     await insertLiveLease('lease-stuck-2')
     // 31 adiamentos já registrados e NENHUMA linha no outbox (publicada/colhida):
     // a âncora da verificação (subtarefa 2) dá step 32 — exatamente o degrau em
@@ -286,8 +412,8 @@ describe('subtarefa 3 — produtor de postdeploy_lane_stuck na exaustão do back
       [batchId],
     )
 
-    const events = { record: vi.fn(async () => undefined) }
-    const verifier = new PostDeployVerifier(...verifierArgs(pool, 30_000, 900_000, events))
+    const sink = createDelegatingSink(pool)
+    const verifier = new PostDeployVerifier(...verifierArgs(pool, 30_000, 900_000, sink.sink))
 
     let current = createMessage(batchId, { executionId: 'exec-stuck-2' })
     await verifier.handle(current)
@@ -298,8 +424,13 @@ describe('subtarefa 3 — produtor de postdeploy_lane_stuck na exaustão do back
     // Em exaustão: pending com atraso no teto (15min ± tolerância de leitura).
     expect(rows[0]!.status).toBe('pending')
     expect(Math.abs(rows[0]!.delay_sec - 900)).toBeLessThanOrEqual(5)
-    const stuckCalls1 = (events.record as ReturnType<typeof vi.fn>).mock.calls
-      .filter(call => call[1] === 'postdeploy_lane_stuck')
+    // Persistência REAL do evento de stuck na tarefa do batch (não mais mock).
+    {
+      const persistedStuck = await readTarefaEventos(`${batchId}:task`, 'postdeploy_lane_stuck')
+      expect(persistedStuck.length, 'stuck PERSISTIDO em tarefa_eventos').toBe(1)
+      expect(Number(persistedStuck[0]!.payload.deferCount)).toBe(32)
+    }
+    const stuckCalls1 = sink.calls.filter(call => call.evento === 'postdeploy_lane_stuck')
     expect(stuckCalls1.length).toBe(1)
     const stuckCorrelation = rows[0]!.correlation_id
     const firstLogRows = await laneFullLogRows()
@@ -318,12 +449,12 @@ describe('subtarefa 3 — produtor de postdeploy_lane_stuck na exaustão do back
     expect(Number(rows[0]!.defer_count)).toBe(32) // step 33 — progressão, não reset
     expect(rows[0]!.status).toBe('pending')
     expect(Math.abs(rows[0]!.delay_sec - 900)).toBeLessThanOrEqual(5)
-    const stuckCalls2 = (events.record as ReturnType<typeof vi.fn>).mock.calls
-      .filter(call => call[1] === 'postdeploy_lane_stuck')
+    const stuckCalls2 = sink.calls.filter(call => call.evento === 'postdeploy_lane_stuck')
     expect(stuckCalls2.length, 'reemissão exausta subsequente não repete o evento').toBe(1)
     const stuckLogs2 = (await laneFullLogRows()).filter(r => asResult(r).transition === 'lane_stuck')
     expect(stuckLogs2.length, 'reemissão exausta subsequente não repete a linha de log').toBe(1)
 
+    await cleanupBatchTask(batchId)
     await pool.query(`DELETE FROM motor_active_executions WHERE execution_id = 'lease-stuck-2'`)
     await pool.query(`DELETE FROM motor_outbox`)
     await pool.query(`DELETE FROM motor_operation_log`)
@@ -335,10 +466,11 @@ describe('subtarefa 3 — produtor de postdeploy_lane_stuck na exaustão do back
     await pool.query(`DELETE FROM motor_outbox`)
     await pool.query(`DELETE FROM motor_operation_log`)
     await pool.query(`DELETE FROM motor_postdeploy_verifications WHERE batch_id = ?`, [batchId])
+    await seedBatchTask(batchId)
     await insertLiveLease('lease-stuck-3')
 
-    const events = { record: vi.fn(async () => undefined) }
-    const verifier = new PostDeployVerifier(...verifierArgs(pool, 1_000, 2_000, events))
+    const sink = createDelegatingSink(pool)
+    const verifier = new PostDeployVerifier(...verifierArgs(pool, 1_000, 2_000, sink.sink))
     const reemit = (verifier as unknown as {
       reemitLaneFull(message: QueueMessage, state?: { reasonCode?: string; extraTokens?: string[] }): Promise<void>
     }).reemitLaneFull.bind(verifier)
@@ -349,8 +481,7 @@ describe('subtarefa 3 — produtor de postdeploy_lane_stuck na exaustão do back
     let rows = await readDeferredRows('lane-full-%stuck-3%')
     expect(rows.length).toBe(1)
     const plainCorrelation = rows[0]!.correlation_id
-    let stuckCalls = (events.record as ReturnType<typeof vi.fn>).mock.calls
-      .filter(call => call[1] === 'postdeploy_lane_stuck')
+    let stuckCalls = sink.calls.filter(call => call.evento === 'postdeploy_lane_stuck')
     expect(stuckCalls.length).toBe(0)
 
     // Ciclo exausto (defer_count 0 ⇒ step 2 ≥ teto): transição única de stuck;
@@ -360,8 +491,12 @@ describe('subtarefa 3 — produtor de postdeploy_lane_stuck na exaustão do back
     expect(rows.length).toBe(1)
     expect(rows[0]!.correlation_id).not.toBe(plainCorrelation)
     const stuckCorrelation = rows[0]!.correlation_id
-    stuckCalls = (events.record as ReturnType<typeof vi.fn>).mock.calls
-      .filter(call => call[1] === 'postdeploy_lane_stuck')
+    // Persistência REAL do evento de stuck na tarefa do batch.
+    {
+      const persistedStuck = await readTarefaEventos(`${batchId}:task`, 'postdeploy_lane_stuck')
+      expect(persistedStuck.length, 'stuck PERSISTIDO em tarefa_eventos').toBe(1)
+    }
+    stuckCalls = sink.calls.filter(call => call.evento === 'postdeploy_lane_stuck')
     expect(stuckCalls.length).toBe(1)
     const transitionRows = (await laneFullLogRows())
       .map(r => asResult(r).transition)
@@ -374,10 +509,10 @@ describe('subtarefa 3 — produtor de postdeploy_lane_stuck na exaustão do back
     rows = await readDeferredRows('lane-full-%stuck-3%')
     expect(rows.length).toBe(1)
     expect(rows[0]!.correlation_id).toBe(stuckCorrelation)
-    stuckCalls = (events.record as ReturnType<typeof vi.fn>).mock.calls
-      .filter(call => call[1] === 'postdeploy_lane_stuck')
+    stuckCalls = sink.calls.filter(call => call.evento === 'postdeploy_lane_stuck')
     expect(stuckCalls.length, 'stuck não re-anuncia em ciclos exaustos do mesmo estado').toBe(1)
 
+    await cleanupBatchTask(batchId)
     await pool.query(`DELETE FROM motor_active_executions WHERE execution_id = 'lease-stuck-3'`)
     await pool.query(`DELETE FROM motor_outbox`)
     await pool.query(`DELETE FROM motor_operation_log`)
