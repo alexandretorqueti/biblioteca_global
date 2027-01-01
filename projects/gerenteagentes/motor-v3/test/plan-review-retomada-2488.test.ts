@@ -22,7 +22,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { Pool } from 'mysql2/promise'
 import { createQueueMessage, type QueueMessage } from '../src/queue/index.js'
 import { MessageBus } from '../src/bus/MessageBus.js'
-import { TaskCoordinator, type TaskCoordinatorRepository, type TaskSnapshot } from '../src/coordinator/index.js'
+import { TaskCoordinator, type PendingPlanDraftSnapshot, type TaskCoordinatorRepository, type TaskSnapshot } from '../src/coordinator/index.js'
 import { AnalysisSessionRecoveryReconciler } from '../src/coordinator/AnalysisSessionRecoveryReconciler.js'
 import type { TaskCoordinatorRepository as RecRepository } from '../src/coordinator/TaskCoordinator.js'
 import type { ConsoleAnalystRunner } from '../src/analysis/ConsoleAnalystRunner.js'
@@ -340,7 +340,12 @@ describe('Contrato pós-recuperação ponta a ponta (postdeploy-30836170): recon
     }
 
     const runner = { start: vi.fn(async () => PLAN_OUTCOME()) }
-    const runReviewer = vi.fn()
+    // Plano espelhado que persistAnalysis gravaria em task_plan_reviews.plano_do_analista;
+    // usado pelo fake de getPendingPlanDraft abaixo (mesmo objeto entregue ao revisor).
+    const draftPersistidoPlano = PLAN_OUTCOME()
+    // Espelho do contrato real PlanReviewRunOutcome.status='revised' — o replay de rascunho
+    // órfão passa por aqui e precisa devolver um objeto válido para registerPlanReviewOutcome.
+    const runReviewer = vi.fn(async (_input: unknown) => ({ status: 'revised' as const, plan: draftPersistidoPlano, model: 'm-revisor', provider: 'p-revisor', sessionKey: null }))
 
     // Espelho do publicador REAL de src/start.ts (~L1322–1328): cria mensagem COM executionId da recuperação.
     function makePublishTaskResume(queue: QueueMessage[]) {
@@ -401,6 +406,13 @@ describe('Contrato pós-recuperação ponta a ponta (postdeploy-30836170): recon
     expect(filaReplay[0].executionId).toBe(EXEC_ID_RECUPERADO)
     expect(filaReplay[0].taskId).toBe(taskRec.taskId)
 
+    // postdeploy-bf66d649 (plano-review-3/2651, subtarefa 2): a leitura do rascunho
+    // órfão pendente devolve o plano EXATAMENTE como persistAnalysis gravou — é o que
+    // o revisor deve receber quando o replay chega com o mesmo executionId. O fake de
+    // persistAnalysis não grava SQL; espelhamos aqui o MESMO objeto que seria persistido.
+    repository.persistAnalysis = vi.fn(async (_taskId: string, _executionId: string) => { draftPersistido = true })
+    repository.getPendingPlanDraft = vi.fn(async (): Promise<PendingPlanDraftSnapshot | null> => ({ plan: draftPersistidoPlano }))
+
     // Consumidor REAL da fila entrega ao coordinator REAL — sem reescrever o id.
     const bus = new MessageBus()
     const eventosCoordinator: Array<{ evento: string; payload?: Record<string, unknown> | null }> = []
@@ -410,17 +422,23 @@ describe('Contrato pós-recuperação ponta a ponta (postdeploy-30836170): recon
     })
     for (const message of filaReplay) await coordinator.handle(message)
 
-    // Critério 1: claim/persist/materialização/release sob o MESMO executionId E do rascunho órfão.
-    // O replay chega ao consumer com o taskId da tarefa (task-p6-900 no fake de pós-recuperação).
-    expect(runner.start).toHaveBeenCalledWith(expect.objectContaining({ taskId: 'task-p6-900' }), EXEC_ID_RECUPERADO)
-    expect(repository.claimAnalysis).toHaveBeenCalledWith('task-p6-900', EXEC_ID_RECUPERADO)
-    expect(draftPersistido).toBe(true)
-    expect(repository.materializeDraftForExecution).toHaveBeenCalled()
-    expect(repository.releaseAnalysisClaim).toHaveBeenCalledWith('task-p6-900', EXEC_ID_RECUPERADO)
+    // Critério 1 (postdeploy/2651 subtarefa 2): o replay consome o RASCUNHO ÓRFÃO —
+    // zero chamadas a runner.start, nenhuma segunda linha em task_plan_reviews
+    // (persistAnalysis NÃO roda) e materialização única sob o MESMO executionId.
+    expect(runner.start).not.toHaveBeenCalled()
+    expect(repository.claimAnalysis).not.toHaveBeenCalled()
+    expect(draftPersistido).toBe(false)
+    const materializationCalls = vi.mocked(repository.materializeDraftForExecution as unknown as ReturnType<typeof vi.fn>).mock.calls
+    expect(materializationCalls.length).toBe(1)
+    expect(materializationCalls[0]![0]).toBe('task-p6-900')
+    expect(materializationCalls[0]![1]).toBe(EXEC_ID_RECUPERADO)
+    expect(eventosCoordinator.some(e => e.evento === 'plan_draft_orphan_replay_started')).toBe(true)
 
-    // Sem parecer persistido no draft ⇒ primeira revisão roda normalmente (não é repetição);
-    // materialização condicionada consome registration=null (parecer já gravado pela revisão).
+    // Sem parecer persistido no draft ⇒ primeira revisão roda normalmente sobre o plano do rascunho;
+    // a materialização recebe o registration derivado do parecer.
     expect(runReviewer).toHaveBeenCalledTimes(1)
+    const reviewInput = runReviewer.mock.calls[0]![0]
+    expect(reviewInput.markers.planoAnalista).toEqual(draftPersistidoPlano)
   })
 
   it('mensagem legada SEM executionId mantém o formato histórico exec-analyze-<taskId>-<messageId>-attempt-<n> ao chegar ao coordinator', async () => {
