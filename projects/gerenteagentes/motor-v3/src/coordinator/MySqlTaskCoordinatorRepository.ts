@@ -1523,26 +1523,27 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
           id: Number(chatInsert.insertId), role: 'assistant', texto: chatTexto,
         })
       }
+      const planReviewPayload = {
+        draftId, executionId, veredito,
+        subtarefasAntes: auditRow.subtarefasAntes, subtarefasDepois: auditRow.subtarefasDepois,
+        modelo: auditRow.modelo, provider: auditRow.provider, sessaoId: auditRow.sessaoId,
+        promptExecucaoId: auditRow.promptExecucaoId, duracaoMs: auditRow.duracaoMs,
+        skipAssinatura: auditRow.skipAssinatura, changeTypes: auditRow.diff?.changeTypes ?? null,
+        justificativas: auditRow.justificativas, motivoRejeicao: auditRow.motivoRejeicao,
+      }
       const [fatoPlanReview] = await connection.query<ResultSetHeader>(
         `INSERT INTO tarefa_eventos (tarefa_id, tarefa_external_id, evento, ator, origem, payload, created_at)
          VALUES (?, ?, ?, 'motor', 'motor', ?, NOW())`,
         [databaseTaskId, taskId,
           veredito === 'skip' || veredito === 'rejeitado' ? 'plan_review_skipped' : 'plan_review_applied',
-          JSON.stringify({
-            draftId, executionId, veredito,
-            subtarefasAntes: auditRow.subtarefasAntes, subtarefasDepois: auditRow.subtarefasDepois,
-            modelo: auditRow.modelo, provider: auditRow.provider, sessaoId: auditRow.sessaoId,
-            promptExecucaoId: auditRow.promptExecucaoId, duracaoMs: auditRow.duracaoMs,
-            skipAssinatura: auditRow.skipAssinatura, changeTypes: auditRow.diff?.changeTypes ?? null,
-            justificativas: auditRow.justificativas, motivoRejeicao: auditRow.motivoRejeicao,
-          })],
+          JSON.stringify(planReviewPayload)],
       )
       pendingHistoryProjections.push({
         insertId: Number(fatoPlanReview.insertId), taskId: databaseTaskId,
         tarefaExternalId: taskId,
         evento: veredito === 'skip' || veredito === 'rejeitado' ? 'plan_review_skipped' : 'plan_review_applied',
         ator: 'motor', origem: 'motor',
-        payload: { draftId, executionId, veredito },
+        payload: planReviewPayload,
       })
 
       await connection.commit()
