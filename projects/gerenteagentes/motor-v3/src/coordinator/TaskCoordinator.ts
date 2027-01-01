@@ -289,6 +289,14 @@ export interface TaskCoordinatorRepository {
     consumidoEm: boolean
   } | null>
   /**
+   * Contexto da funcionalidade vinculada à tarefa (`funcionalidades.nome`/
+   * `slug`/`descricao`) para o marcador `{contexto_funcionalidade}` da revisão
+   * de plano. Opcional — fakes legados não o têm; retorna `null` quando a
+   * tarefa não tem funcionalidade vinculada ou sem conteúdo útil (degradação
+   * honesta para `[SEM_VALOR:contexto_funcionalidade]`).
+   */
+  getTaskFeatureContext?(taskId: string): Promise<string | null>
+  /**
    * task-p2-1272/2122 (observabilidade): motivo persistido da última retenção
    * de claim (`task_runtime_facts.capacity_wait_reason_code`), lido APÓS o
    * commit do claim para o espelho canônico no chat (DEPLOY_DRAIN_MODE).
@@ -708,6 +716,7 @@ export class TaskCoordinator {
         })
       } else if (reviewGateEligible && !planReviewOff) {
         try {
+          const contextoFuncionalidade = await this.readTaskFeatureContext(task.taskId)
           const reviewOutcome = await this.planReviewer.run({
             // reviewGateEligible garante projectSlug truthy (o booleano não carrega
             // o narrowing do union — assertção local equivalente à condição).
@@ -719,6 +728,7 @@ export class TaskCoordinator {
               tarefaTitulo: analysisTask.title ?? undefined,
               tarefaDescricao: analysisTask.description ?? undefined,
               planoAnalista: { subtasks: outcome.subtasks, coverage: outcome.coverage },
+              ...(contextoFuncionalidade ? { contextoFuncionalidade } : {}),
             },
           })
           if (reviewOutcome.status === 'revised') {
@@ -1096,6 +1106,24 @@ export class TaskCoordinator {
     } catch (error) {
       console.warn(`[TaskCoordinator] falha ao ler plan_review_enabled do projeto ${projectSlug}:`, error instanceof Error ? error.message : String(error))
       return undefined
+    }
+  }
+
+  /**
+   * Leitura defensiva do contexto funcional da tarefa para o marcador
+   * `{contexto_funcionalidade}` da revisão de plano. Repositório sem o método
+   * (fakes legados), ausência de vínculo ou falha de leitura retornam `null`
+   * para omitir o campo e manter `[SEM_VALOR:contexto_funcionalidade]`.
+   */
+  private async readTaskFeatureContext(taskId: string): Promise<string | null> {
+    if (typeof this.repository.getTaskFeatureContext !== 'function') return null
+    try {
+      const value = await this.repository.getTaskFeatureContext(taskId)
+      const trimmed = typeof value === 'string' ? value.trim() : ''
+      return trimmed.length > 0 ? trimmed : null
+    } catch (error) {
+      console.warn(`[TaskCoordinator] falha ao ler contexto da funcionalidade da tarefa ${taskId}:`, error instanceof Error ? error.message : String(error))
+      return null
     }
   }
 
