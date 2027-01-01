@@ -1,9 +1,12 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   CAPACITY_WAIT_VISIBLE_QUERY,
+  ORPHAN_RUNNING_SUBTASKS_QUERY,
   buildByStatusPayload,
+  classifyRunningEntries,
   fetchCapacityWaitingTasks,
   projectCapacityWait,
+  withOrphanRunningQueue,
 } from '../src/status/CapacityWaitVisibility.js'
 
 /**
@@ -122,5 +125,82 @@ describe('buildByStatusPayload — distinguibilidade (critério de aceite)', () 
     // para o consumidor antigo de by-status.
     expect(waiting.executions).toEqual(executions)
     expect(stalled.executions).toEqual(executions)
+  })
+})
+
+describe('task-p2-1410/2627 — honestidade da fila (rodando / sem dono / aguardando fila)', () => {
+  it("subtarefa running SEM lease viva e SEM sessão ativa é exibida como 'sem dono', nunca 'Em execução'", async () => {
+    const query = vi.fn().mockResolvedValueOnce([[{
+      subtaskId: 2515, taskId: 1410, externalId: 'task-p2-1410', hasActiveSession: 0, hasLiveLease: 0,
+    }]])
+    const payload = buildByStatusPayload([], [])
+    const enriched = await withOrphanRunningQueue(payload, { query } as never)
+
+    expect(enriched.orphanRunningCount).toBe(1)
+    expect(enriched.orphanRunningQueue[0]).toMatchObject({
+      taskId: 1410,
+      subtaskId: 2515,
+      state: 'ownerless',
+      reason: 'running sem lease e sem sessão ativa / aguardando re-adoção',
+    })
+    expect(enriched.runningStateCounts?.ownerless).toBe(1)
+    // O contrato canônico não muda para o consumidor antigo de by-status.
+    expect(enriched.executions).toEqual([])
+    expect(enriched.capacityWaitVisible).toBe(false)
+  })
+
+  it("subtarefa running com SESSÃO active mas SEM lease é 'sem dono' com motivo de re-adoção (alvo da ST1)", async () => {
+    const query = vi.fn().mockResolvedValueOnce([[{
+      subtaskId: 2515, taskId: 1410, externalId: null, hasActiveSession: 1, hasLiveLease: 0,
+    }]])
+    const enriched = await withOrphanRunningQueue(buildByStatusPayload([], []), { query } as never)
+
+    expect(enriched.orphanRunningCount).toBe(1)
+    expect(enriched.orphanRunningQueue[0]).toMatchObject({
+      state: 'ownerless',
+      hasActiveSession: true,
+      reason: 'sessão sem lease / aguardando re-adoção',
+    })
+  })
+
+  it('regressão: running COM lease viva + sessão ativa permanece "Em execução" (nada muda)', async () => {
+    const query = vi.fn().mockResolvedValueOnce([[{
+      subtaskId: 2600, taskId: 1430, externalId: 'task-p2-1430', hasActiveSession: 1, hasLiveLease: 1,
+    }]])
+    const executions = [{ taskId: 1430 }]
+    const enriched = await withOrphanRunningQueue(buildByStatusPayload(executions, []), { query } as never, executions)
+
+    expect(enriched.orphanRunningCount).toBe(0)
+    expect(enriched.runningStateCounts?.running).toBe(1)
+    // Fim do descompasso "quem conta × quem usa": a fila reflete a verdade da tabela de leases.
+    expect(query.mock.calls[0][0]).toContain("mae.expires_at > NOW()")
+  })
+
+  it('classifyRunningEntries é pura e cobre os três ramos (rodando / sem dono / aguardando fila)', () => {
+    const rows = [
+      { subtaskId: 1, taskId: 10, externalId: null, hasActiveSession: true, hasLiveLease: true },   // concordante → running
+      { subtaskId: 2, taskId: 11, externalId: null, hasActiveSession: false, hasLiveLease: false }, // órfã total → ownerless
+      { subtaskId: 3, taskId: 12, externalId: 'task-x', hasActiveSession: false, hasLiveLease: true }, // lease viva sem sessão/launcher → queue_wait
+    ]
+    const result = classifyRunningEntries(rows, [])
+    expect(result.counts).toEqual({ running: 1, ownerless: 1, queueWait: 1 })
+    expect(result.ownerless.map(e => e.subtaskId)).toEqual([2])
+    expect(result.all.find(e => e.subtaskId === 3)?.state).toBe('queue_wait')
+
+    // Launcher vivo em memória conta como concordância quando a lease existe.
+    const withLauncher = classifyRunningEntries(
+      [{ subtaskId: 4, taskId: 13, externalId: null, hasActiveSession: false, hasLiveLease: true }],
+      [{ taskId: 13 }],
+    )
+    expect(withLauncher.counts.running).toBe(1)
+    expect(withLauncher.ownerless).toHaveLength(0)
+  })
+
+  it('ORPHAN_RUNNING_SUBTASKS_QUERY traz os DOIS fatos persistidos (lease + sessão)', () => {
+    expect(ORPHAN_RUNNING_SUBTASKS_QUERY).toContain("mas.status = 'active'")
+    expect(ORPHAN_RUNNING_SUBTASKS_QUERY).toContain("mae.phase = 'development'")
+    expect(ORPHAN_RUNNING_SUBTASKS_QUERY).toContain('mae.expires_at > NOW()')
+    // Tri-estado exige TODAS as running; o filtro de órfãs é feito em memória contra getActiveExecutions().
+    expect(ORPHAN_RUNNING_SUBTASKS_QUERY).not.toContain('AND NOT EXISTS')
   })
 })
