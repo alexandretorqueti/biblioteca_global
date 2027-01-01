@@ -563,7 +563,7 @@ describe('AnalysisSessionRecoveryReconciler', () => {
   describe('adiamento de retomada quando a lane da sessão está ocupada (anti-takeover)', () => {
     /** Harness compartilhado: pool/repository/runner/console com estado controlável. */
     function laneHarness(options: {
-      statuses: Array<{ isComplete: boolean; isFailed?: boolean; error?: string; lastResponse?: string; laneBusy?: boolean }>
+      statuses: Array<{ isComplete: boolean; isFailed?: boolean; error?: string; lastResponse?: string; laneBusy?: boolean; activity?: { fingerprint?: string; repeatedToolCalls: number } }>
       resume?: () => Promise<never> | Promise<unknown>
       blocker?: { blockForAnalysisRecoveryFailure: ReturnType<typeof vi.fn> }
     }) {
@@ -682,6 +682,46 @@ describe('AnalysisSessionRecoveryReconciler', () => {
       expect(harness.events.record).not.toHaveBeenCalledWith(task.taskId, 'analysis_recovery_deferred_lane_busy', 'motor', expect.any(Object))
       await vi.waitFor(() => expect(harness.events.record).toHaveBeenCalledWith(task.taskId, 'analysis_recovery_failed', 'motor', expect.objectContaining({ closeReason: 'recovery_session_failed' })))
       expect(harness.repository.releaseAnalysisClaim).toHaveBeenCalledWith(task.taskId, 'exec-recovery-868')
+    })
+
+    // Bloqueio 5490 (task 1499, 2027-01-01): o reconciliador injetou o nudge de
+    // retomada numa sessão cujo run original ainda processava (agente
+    // congestionado, `queueDepth=1 queued_behind_active_work`) e o describe NÃO
+    // expunha `hasActiveRun` (o Gateway só marca como ativo o run registrado em
+    // chatAbortControllers/embedded; o enfileirado fica de fora). A primeira
+    // leitura da sessão não tinha `previousFp`, então o adiamento por
+    // `fingerprint_progressed` não disparava e o nudge saía na hora — o Gateway
+    // derrubava o run original com EmbeddedAttemptSessionTakeoverError e a única
+    // tentativa de recuperação era queimada (analysis_recovery_failed).
+    it('primeira leitura de sessão com atividade visível apenas observa (bloqueio 5490)', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      try {
+        const takeover = new Error('EmbeddedAttemptSessionTakeoverError: session file changed while embedded prompt lock was released')
+        const harness = laneHarness({
+          // Sessão viva com atividade (fingerprint) e sem laneBusy no describe.
+          statuses: [
+            { isComplete: false, activity: { fingerprint: 'fp-1', repeatedToolCalls: 1 } },
+            { isComplete: false, activity: { fingerprint: 'fp-1', repeatedToolCalls: 1 } },
+          ],
+          resume: async () => { throw takeover },
+        })
+
+        // Ciclo 1: só observa. Nenhum nudge é injetado na lane ocupada.
+        await expect(harness.reconciler.reconcile()).resolves.toBeUndefined()
+        await vi.waitFor(() => expect(harness.events.record).toHaveBeenCalledWith(task.taskId, 'analysis_recovery_deferred_lane_busy', 'motor', expect.objectContaining({
+          sessionId: 55,
+          reason: 'awaiting_liveness_evidence',
+        })))
+        expect(harness.runner.resume).not.toHaveBeenCalled()
+        expect(harness.events.record).not.toHaveBeenCalledWith(task.taskId, 'analysis_recovery_requested', 'motor', expect.any(Object))
+
+        // Ciclo 2: fingerprint não mudou → a lane segue sem evidência de
+        // progresso e o retry só então acontece (comportamento pré-existente).
+        await expect(harness.reconciler.reconcile()).resolves.toBeUndefined()
+        await vi.waitFor(() => expect(harness.runner.resume).toHaveBeenCalled())
+      } finally {
+        errorSpy.mockRestore()
+      }
     })
   })
 })
