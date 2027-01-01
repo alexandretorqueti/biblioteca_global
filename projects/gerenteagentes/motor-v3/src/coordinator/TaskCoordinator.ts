@@ -1,6 +1,6 @@
 import type { MessageBus } from '../bus/MessageBus.js'
 import type { QueueMessage } from '../queue/QueueMessage.js'
-import type { AnalysisOutcome } from '../analysis/AnalystReply.js'
+import type { AnalysisOutcome, PlannedSubtask } from '../analysis/AnalystReply.js'
 import type { DerivedTaskStatus } from '../status/DerivedTaskStatus.js'
 import { randomUUID } from 'node:crypto'
 import { AnalystProviderCapacityHeldError } from '../shared/providerCapacityWait.js'
@@ -30,6 +30,21 @@ import type {
  * PlanReviewRunOutcome>`); sem implementação injetada o fluxo permanece
  * exatamente o atual.
  */
+/**
+ * Leitura do plano persistido de UMA execução (rascunho órfão) para a fase de
+ * revisão — postdeploy-bf66d649 (plano-review-3/2651, subtarefa 2).
+ *
+ * Retorna `null` quando NÃO existe rascunho pendente utilizável para
+ * `(tarefa, executionId)` — ausência de linha, draft já com parecer/
+ * materializado/consumido ou `plano_do_analista` ilegível/vazio. Opcional no
+ * repositório por contrato: fakes/fixtures legados seguem válidos e o
+ * coordinator mantém integralmente o comportamento histórico.
+ */
+export interface PendingPlanDraftSnapshot {
+  /** Plano do analista tal como gravado em `task_plan_reviews.plano_do_analista`. */
+  plan: unknown
+}
+
 export interface PlanReviewPort {
   run(input: PlanReviewRunInput): Promise<PlanReviewRunOutcome>
 }
@@ -288,6 +303,22 @@ export interface TaskCoordinatorRepository {
     materializadoEm: boolean
     consumidoEm: boolean
   } | null>
+  /**
+   * postdeploy-bf66d649 (plano-review-3/2651, subtarefa 2) — leitura do plano
+   * persistido do DRAFT ÓRFÃO de UMA execução (retomada/replay com o MESMO
+   * analysis_execution_id depois que a recuperação liberou o claim):
+   * `veredito NULL`, `materializado_em/consumido_em NULL` e
+   * `plano_do_analista` íntegro. O TaskCoordinator usa esta leitura ANTES do
+   * claim para NÃO abrir nova sessão do analista quando existe rascunho
+   * pendente — salta direto para a fase de revisão/materialização.
+   *
+   * Retorna `null` em TODAS as situações sem rascunho utilizável:
+   * ausência de linha, draft já com parecer/materializado/consumido ou JSON
+   * ilegível/vazio — nesses casos o coordinator cai na análise completa do
+   * zero (comportamento histórico) com evento durável de fallback.
+   * Opcional por contrato: fakes/fixtures legados seguem válidos.
+   */
+  getPendingPlanDraft?(taskId: string, executionId: string): Promise<PendingPlanDraftSnapshot | null>
   /**
    * Contexto da funcionalidade vinculada à tarefa (`funcionalidades.nome`/
    * `slug`/`descricao`) para o marcador `{contexto_funcionalidade}` da revisão
@@ -606,6 +637,46 @@ export class TaskCoordinator {
 
     const executionId = this.executionIdFactory(message)
     const analysisAttempt = message.attempt || 1
+
+    // postdeploy-bf66d649 (plano-review-3/2651, subtarefa 2) — RASCUNHO ÓRFÃO:
+    // retomada/replay com o MESMO executionId cujo draft ficou pendente em
+    // task_plan_reviews depois que a recuperação liberou o claim. Quando existe
+    // rascunho utilizável (veredito/materializado/consumido NULL e plano íntegro),
+    // NÃO se abre nova sessão do analista nem segunda linha de draft: salta-se
+    // direto para a fase de revisão + materialização (ramos idênticos aos do
+    // caminho pós-persistAnalysis). Sem rascunho ou com JSON ilegível ⇒ análise
+    // completa do zero (comportamento histórico) + evento durável de fallback.
+    if (
+      typeof this.repository.getPendingPlanDraft === 'function'
+      && task.projectSlug != null
+      && this.planReviewer != null
+      && await this.readPlanReviewFlag(task.projectSlug as string) !== false
+    ) {
+      let pendingDraft: PendingPlanDraftSnapshot | null = null
+      try {
+        pendingDraft = await this.repository.getPendingPlanDraft(task.taskId, executionId)
+      } catch (error) {
+        console.warn(`[TaskCoordinator] falha ao ler rascunho órfão da tarefa ${task.taskId}:`, error instanceof Error ? error.message : String(error))
+      }
+      if (!pendingDraft) {
+        await this.recordEvent(task.taskId, 'plan_draft_resume_fallback', {
+          executionId,
+          attempt: analysisAttempt,
+          note: 'retomada sem rascunho pendente utilizável em task_plan_reviews — análise completa do zero (comportamento histórico)',
+        })
+      } else {
+        const resumed = await this.replayOrphanedPlanDraft({
+          message, task, executionId, analysisAttempt, operationId, sequenceStart: sequence, draft: pendingDraft,
+        })
+        if (resumed) {
+          // Ciclo concluído ou pendência durável registrada: a mensagem foi
+          // consumida. NÃO se re-enfileira nem se duplica o enfileiramento de
+          // resume; falhas internas caíram no fluxo histórico via evento fallback.
+          return
+        }
+      }
+    }
+
     const claimed = await this.repository.claimAnalysis(task.taskId, executionId)
     if (claimed === 'capacity_waiting') {
       const deferCount = this.readCapacityDeferCount(message)
@@ -1077,6 +1148,170 @@ export class TaskCoordinator {
 
   private errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error)
+  }
+
+  /**
+   * postdeploy-bf66d649 (plano-review-3/2651, subtarefa 2) — replay de um
+   * RASCUNHO ÓRFÃO: a retomada chega com o MESMO executionId da análise
+   * recuperada (ST1), sem claim ativo (o reconciliador liberou antes de enfileirar)
+   * e sem sub-tarefas. Em vez de abrir nova sessão do analista (`runner.start`),
+   * revisa-se o plano persistido no draft existente e materializa-se com o
+   * parecer resultante — os mesmos ramos `planReviewer.run(...)` +
+   * `registerPlanReviewOutcome` + `materializeDraftForExecution(registration)`
+   * do caminho pós-persistAnalysis, SEM `persistAnalysis` (a linha já existe:
+   * gravá-la de novo criaria segunda linha órfã).
+   *
+   * Retorna `true` quando o ciclo terminou em estado durável — revisão+materialização
+   * concluídas ou pendência registrada para reavaliação posterior. Nunca lança:
+   * falhas viram evento durável (`plan_draft_resume_fallback`) e devolvem
+   * `false`, deixando a mensagem seguir pelo fluxo histórico completo.
+   */
+  private async replayOrphanedPlanDraft(args: {
+    message: QueueMessage
+    task: TaskSnapshot
+    executionId: string
+    analysisAttempt: number
+    operationId?: string | null
+    sequenceStart?: number | null
+    draft: PendingPlanDraftSnapshot
+  }): Promise<boolean> {
+    const { message, task, executionId, analysisAttempt } = args
+    let sequence = args.sequenceStart ?? 1
+    try {
+      if (args.operationId != null) {
+        const seq = args.sequenceStart ?? 1
+        await this.log(args.operationId, seq + 0, 'decision', 'executed', message, {
+          reasonCode: 'plan_draft_orphan_replay', result: { executionId },
+        }).catch(() => {})
+      }
+      await this.recordEvent(task.taskId, 'plan_draft_orphan_replay_started', {
+        executionId,
+        attempt: analysisAttempt,
+        note: 'rascunho órfão pendente (veredito/materializado NULL) — revisão direta sem runner.start nem persistAnalysis (plano-review-3/2651)',
+      })
+      // Espelho do marcador do caminho pós-persistAnalysis: o revisor recebe o
+      // plano EXATAMENTE como gravado no rascunho ({subtasks, coverage}).
+      const contextoFuncionalidade = await this.readTaskFeatureContext(task.taskId)
+      const reviewOutcome = await this.planReviewer!.run({
+        projectSlug: task.projectSlug as string,
+        agentId: task.agentId,
+        taskId: task.taskId,
+        executionId,
+        markers: {
+          tarefaTitulo: task.title ?? undefined,
+          tarefaDescricao: task.description ?? undefined,
+          planoAnalista: args.draft.plan,
+          ...(contextoFuncionalidade ? { contextoFuncionalidade } : {}),
+        },
+      })
+      if (reviewOutcome.status === 'revised') {
+        const planRegistration = registerPlanReviewOutcome(
+          reviewOutcome as ConsumedPlanReviewOutcome,
+          args.draft.plan as Parameters<typeof registerPlanReviewOutcome>[1],
+        )
+        if (args.operationId != null) {
+          await this.log(args.operationId, sequence++, 'primitive', 'succeeded', message, {
+            primitiveCode: 'run_plan_review_orphan_replay', result: { executionId, model: reviewOutcome.model ?? null, provider: reviewOutcome.provider ?? null }, reasonCode: 'plan_review_revised',
+          }).catch(() => {})
+        }
+        await this.recordEvent(task.taskId, 'plan_review_completed', {
+          executionId, attempt: analysisAttempt,
+          status: 'revised', model: reviewOutcome.model ?? null, provider: reviewOutcome.provider ?? null,
+          veredito: planRegistration.decisao.veredito,
+          sessaoId: reviewOutcome.sessionKey ?? null,
+          subtarefasAntes: planRegistration.line.subtarefasAntes,
+          subtarefasDepois: planRegistration.line.subtarefasDepois,
+          duracaoMs: planRegistration.line.duracaoMs,
+          promptExecucaoId: planRegistration.line.promptExecucaoId,
+          skipAssinatura: planRegistration.line.skipAssinatura,
+          note: 'retomada de rascunho órfão — parecer validado; materializacao condicionada usa o plano revisado (plano-review-3/2651)',
+        })
+        return await this.materializeOrphanReplay(args, planRegistration)
+      }
+      // Fail-open por contrato do runner (capacity_wait/technical_failure/
+      // invalid_response/configuration): a assinatura durável é registrada e a
+      // materialização segue com o plano do analista — exatamente como no ramo
+      // pós-persistAnalysis. O draft recebe veredito/materializado_em.
+      const planRegistration = registerPlanReviewOutcome(
+        reviewOutcome as ConsumedPlanReviewOutcome,
+        args.draft.plan as Parameters<typeof registerPlanReviewOutcome>[1],
+      )
+      if (args.operationId != null) {
+        await this.log(args.operationId, sequence++, 'primitive', 'skipped', message, {
+          primitiveCode: 'run_plan_review_orphan_replay', result: { executionId, signature: reviewOutcome.signature, reason: reviewOutcome.reason ?? null }, reasonCode: `plan_review_skipped_${reviewOutcome.reason ?? 'unknown'}`,
+        }).catch(() => {})
+      }
+      await this.recordEvent(task.taskId, 'plan_review_skipped', {
+        executionId, attempt: analysisAttempt,
+        signature: reviewOutcome.signature,
+        reason: reviewOutcome.reason ?? null,
+        error: reviewOutcome.error ?? null,
+        failureSignature: reviewOutcome.failureSignature ?? null,
+        veredito: planRegistration.line.veredito,
+        sessaoId: reviewOutcome.sessionKey ?? null,
+        duracaoMs: planRegistration.line.duracaoMs,
+        promptExecucaoId: planRegistration.line.promptExecucaoId,
+        note: 'retomada de rascunho órfão — fail-open; materializacao continua com o plano do analista (plano-review-3/2651)',
+      })
+      return await this.materializeOrphanReplay(args, planRegistration)
+    } catch (error) {
+      // Falha inesperada no replay NÃO derruba a mensagem nem perde dados:
+      // evento durável + devolução ao fluxo histórico completo (runner.start).
+      const errorMessage = error instanceof Error ? error.message : String(error)
+      console.warn(`[TaskCoordinator] replay de rascunho órfão falhou na tarefa ${task.taskId}:`, errorMessage)
+      try {
+        await this.recordEvent(task.taskId, 'plan_draft_resume_fallback', {
+          executionId, attempt: analysisAttempt, error: errorMessage.slice(0, 500),
+          note: 'falha inesperada no replay do rascunho órfão — retomada via análise completa do zero (comportamento histórico)',
+        })
+      } catch { /* trilha best-effort nunca trava o fallback */ }
+      return false
+    }
+  }
+
+  /** Materialização condicionada do replay de rascunho órfão + desfecho auditado. */
+  private async materializeOrphanReplay(
+    args: Omit<Parameters<TaskCoordinator['replayOrphanedPlanDraft']>[0], 'draft'>,
+    planRegistration: PlanReviewRegistration,
+  ): Promise<boolean> {
+    let materializationStatus: string | null = null
+    try {
+      const materialization = await this.repository.materializeDraftForExecution?.(args.task.taskId, args.executionId, planRegistration) ?? null
+      materializationStatus = materialization?.status ?? null
+    } catch (error) {
+      // Rollback total na transação do repositório; a pendência é registrada e
+      // a mensagem NÃO se perde — sem runner.start nem segunda linha.
+      console.warn(`[TaskCoordinator] materializacao do replay orfao falhou na tarefa ${args.task.taskId}:`, error instanceof Error ? error.message : String(error))
+    }
+    if (materializationStatus === 'invalid_draft') {
+      // Plano gravado corrompido descoberto tarde demais para revisar: evento
+      // durável e fluxo histórico completo como rede de segurança.
+      await this.recordEvent(args.task.taskId, 'plan_draft_resume_fallback', {
+        executionId: args.executionId, attempt: args.analysisAttempt,
+        status: 'invalid_draft', note: 'draft órfão com plano ilegível/sem subtasks na materialização — análise completa do zero (comportamento histórico)',
+      })
+      return false
+    }
+    if (materializationStatus === 'materialized' || materializationStatus === 'already_materialized') {
+      await this.emit('ANALYSIS_COMPLETED', args.message, { executionId: args.executionId, analysisAttempt: args.analysisAttempt })
+      await this.recordEvent(args.task.taskId, 'analysis_completed_orphan_replay', {
+        executionId: args.executionId, attempt: args.analysisAttempt,
+        planMaterializado: true, vereditoPlanoRevisor: planRegistration.line.veredito,
+        materializationStatus,
+        note: 'rascunho órfão consumido pela retomada — sem runner.start nem segunda linha em task_plan_reviews (plano-review-3/2651)',
+      })
+      await this.emitTaskReady(args.message, { executionId: args.executionId, analysisAttempt: args.analysisAttempt })
+      return true
+    }
+    // no_draft/no_verdict/unavailable/null ou falha de leitura: o estado não é
+    // durável ainda. Registra a pendência e devolve `false` para o fluxo histórico
+    // assumir (claim → runner.start), que reaproveita o draft via idempotência.
+    await this.recordEvent(args.task.taskId, 'plan_materialization_pending_recovery', {
+      executionId: args.executionId,
+      status: materializationStatus ?? 'unavailable',
+      note: 'replay do rascunho órfão não concluiu a materialização — fluxo completo assume como rede de segurança (plano-review-3/2651)',
+    })
+    return false
   }
 
   /** Auditoria best-effort: falha de trilha não derruba o fluxo principal. */
