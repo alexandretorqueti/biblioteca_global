@@ -132,7 +132,17 @@ describe('WorkerLauncher', () => {
 
   // Estado pós-resgate do resolvedor (solução #25 / bloqueio 5379): entrega
   // commitada na branch da subtarefa e pushada; base permanece ancorada.
-  const makeRescuedWorkspace = (opts: { subtaskId: number; subjects: string[]; pushed?: boolean }) => {
+  // syncSubjects/syncInFirstParent (bloqueio 5510): o reaproveitamento do
+  // worktree pode trazer commits de OUTRAS tarefas — via merge de sync (2º
+  // parent, pano de fundo) ou embutidos na própria linha da branch (anomalia).
+  const makeRescuedWorkspace = (opts: {
+    subtaskId: number
+    subjects: string[]
+    pushed?: boolean
+    syncSubjects?: string[]
+    syncInFirstParent?: boolean
+    integrationRef?: boolean
+  }) => {
     const repo = mkdtempSync(`${tmpdir()}/motor-rescued-`)
     execFileSync('git', ['init', '-b', 'base-desenvolvimento'], { cwd: repo })
     execFileSync('git', ['config', 'user.name', 'test'], { cwd: repo })
@@ -148,6 +158,27 @@ describe('WorkerLauncher', () => {
       execFileSync('git', ['add', '.'], { cwd: repo })
       execFileSync('git', ['commit', '-m', subject], { cwd: repo })
     })
+    if (opts.syncSubjects?.length) {
+      if (opts.syncInFirstParent) {
+        opts.syncSubjects.forEach((subject, i) => {
+          writeFileSync(`${repo}/sync-${i}.txt`, `${subject}\n`)
+          execFileSync('git', ['add', '.'], { cwd: repo })
+          execFileSync('git', ['commit', '-m', subject], { cwd: repo })
+        })
+      } else {
+        execFileSync('git', ['checkout', '-b', 'sync-side', base], { cwd: repo })
+        opts.syncSubjects.forEach((subject, i) => {
+          writeFileSync(`${repo}/sync-${i}.txt`, `${subject}\n`)
+          execFileSync('git', ['add', '.'], { cwd: repo })
+          execFileSync('git', ['commit', '-m', subject], { cwd: repo })
+        })
+        execFileSync('git', ['checkout', branch], { cwd: repo })
+        execFileSync('git', ['merge', '--no-ff', '--no-edit', 'sync-side'], { cwd: repo })
+      }
+    }
+    if (opts.integrationRef) {
+      execFileSync('git', ['update-ref', 'refs/remotes/origin/motor-v3-work/integration-task-x', 'HEAD'], { cwd: repo })
+    }
     if (opts.pushed !== false) {
       execFileSync('git', ['update-ref', `refs/remotes/origin/${branch}`, 'HEAD'], { cwd: repo })
     }
@@ -175,6 +206,98 @@ describe('WorkerLauncher', () => {
 
       expect(result).toMatchObject({ success: true, attempts: 1, hasChanges: false, noChangesNeeded: true, buildPassed: true })
       expect(mocks.runBuild.handler).not.toHaveBeenCalled()
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  // Bloqueio 5510 (subtarefa 2645 / task-p2-1463): o resgate do 5506 deixou a
+  // entrega na branch com a convenção canônica do Motor (subtarefa <seq>), e a
+  // re-preparação do worktree FF'd a branch para o tip da integração — um merge
+  // de sync cujo 2º parent traz commits de OUTRAS tarefas para a faixa.
+  it('aceita entrega pela convenção SEQ com merge de sync na faixa (regressão bloqueio 5510)', async () => {
+    const { repo, base, branch } = makeRescuedWorkspace({
+      subtaskId: 2645,
+      subjects: ['motor-v3: tarefa task-p2-1463, subtarefa 2 (resgate monitor: gate de reuso por commit + guarda de intent-lease no lookup)'],
+      syncSubjects: [
+        'motor-v3: tarefa 1501, subtarefa 1',
+        'motor-v3: tarefa postdeploy-x-1394, subtarefa 6',
+      ],
+      integrationRef: true,
+    })
+    try {
+      mockContext.worktreePath = repo
+      mockContext.repoPath = repo
+      mockContext.branchName = branch
+      mockContext.subtaskId = 2645
+      mockContext.subtaskSeq = 2
+      mockContext.baseCommitSha = base
+      mocks.createSession.handler.mockResolvedValue({ success: true })
+      mocks.sendMessage.handler.mockResolvedValue({ success: true })
+      mocks.waitForCompletion.handler.mockResolvedValue({ success: true, data: { response: 'Entrega confirmada: o HEAD já contém f1253c11. Rodei npx tsc --noEmit: 0 erros e npx vitest: 4725 testes passando. ::DONE::' } })
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+
+      const result = await launcher.executeTask(mockContext, 'Integrar gate de reuso de sessão pós-deploy')
+
+      expect(result).toMatchObject({ success: true, attempts: 1, hasChanges: false, noChangesNeeded: true, buildPassed: true })
+      expect(mocks.runBuild.handler).not.toHaveBeenCalled()
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('mantém o bloqueio quando commit fora da convenção está na PRÓPRIA linha da branch (gate intacto — 5510)', async () => {
+    const { repo, base, branch } = makeRescuedWorkspace({
+      subtaskId: 2645,
+      subjects: ['motor-v3: tarefa task-p2-1463, subtarefa 2 — entrega legítima'],
+      syncSubjects: ['ajuste manual fora da convenção na linha da branch'],
+      syncInFirstParent: true,
+    })
+    try {
+      mockContext.worktreePath = repo
+      mockContext.repoPath = repo
+      mockContext.branchName = branch
+      mockContext.subtaskId = 2645
+      mockContext.subtaskSeq = 2
+      mockContext.baseCommitSha = base
+      mocks.createSession.handler.mockResolvedValue({ success: true })
+      mocks.sendMessage.handler.mockResolvedValue({ success: true })
+      mocks.waitForCompletion.handler.mockResolvedValue({ success: true, data: { response: 'Nada alterei, o worktree já tem tudo. ::DONE::' } })
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+
+      const result = await launcher.executeTask(mockContext, 'Integrar gate de reuso de sessão pós-deploy')
+
+      expect(result.success).toBe(false)
+      expect(result.error).toMatch(/não alterou o worktree autorizado/)
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('mantém o bloqueio quando a entrega na linha é de OUTRA subtarefa (seq/irmã alheia — 5510)', async () => {
+    const { repo, base, branch } = makeRescuedWorkspace({
+      subtaskId: 2646,
+      subjects: ['motor-v3: tarefa task-p2-1463, subtarefa 2 — entrega da irmã 2645'],
+    })
+    try {
+      mockContext.worktreePath = repo
+      mockContext.repoPath = repo
+      mockContext.branchName = branch
+      mockContext.subtaskId = 2646
+      mockContext.subtaskSeq = 3
+      mockContext.baseCommitSha = base
+      mocks.createSession.handler.mockResolvedValue({ success: true })
+      mocks.sendMessage.handler.mockResolvedValue({ success: true })
+      mocks.waitForCompletion.handler.mockResolvedValue({ success: true, data: { response: 'O HEAD já traz tudo. ::DONE::' } })
+      mocks.parseReply.handler.mockResolvedValue({ success: true, data: { hasDoneMarker: true } })
+      mocks.verifyGit.handler.mockResolvedValue({ success: true, data: { hasChanges: false } })
+
+      const result = await launcher.executeTask(mockContext, 'Testes de regressão dos quatro ramos')
+
+      expect(result.success).toBe(false)
+      expect(result.error).toMatch(/não alterou o worktree autorizado/)
     } finally {
       rmSync(repo, { recursive: true, force: true })
     }
