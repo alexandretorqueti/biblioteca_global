@@ -675,6 +675,16 @@ export class TaskCoordinator {
         ? await this.readPlanReviewFlag(task.projectSlug as string)
         : undefined
       const planReviewOff = planReviewFlag === false || planReviewFlag === null
+      // Ciclo rascunho-antes-da-revisão: persistir o draft ANTES de invocar
+      // readPlanReviewDraftState / planReviewer.run(), garantindo que exista linha
+      // em task_plan_reviews (veredito = NULL) durante toda a sessão revisora.
+      if (planReviewOff) {
+        // Flag desligada: persiste materializando direto (comportamento idêntico ao
+        // pré-funcionalidade — mesma transação, mesmos eventos, zero task_plan_reviews).
+        await this.repository.persistAnalysis(task.taskId, executionId, outcome, { planReviewEnabled: false })
+      } else {
+        await this.repository.persistAnalysis(task.taskId, executionId, outcome)
+      }
       // task-p2-1400/2488 — idempotência de replay/retentativa: se o draft
       // desta execução já tem parecer PERSISTIDO (veredito NOT NULL) ou já foi
       // materializado, NÃO se abre segunda revisão — a materialização
@@ -789,13 +799,6 @@ export class TaskCoordinator {
         }
       }
 
-      if (planReviewOff) {
-        // Flag desligada: persiste materializando direto (comportamento idêntico ao
-        // pré-funcionalidade — mesma transação, mesmos eventos, zero task_plan_reviews).
-        await this.repository.persistAnalysis(task.taskId, executionId, outcome, { planReviewEnabled: false })
-      } else {
-        await this.repository.persistAnalysis(task.taskId, executionId, outcome)
-      }
       // task-p2-1400/2487 — materialização condicionada AO DRAFT EXISTIR (ramo
       // plan). Sem parecer (planRegistration null) ou sem implementação real do
       // repositório (fakes legados), nada muda: o método é opcional por

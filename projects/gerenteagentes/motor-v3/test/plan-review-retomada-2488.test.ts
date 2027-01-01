@@ -114,6 +114,84 @@ describe('TaskCoordinator — replay nunca abre segunda revisão (task-p2-1400/2
   })
 })
 
+describe('TaskCoordinator — ciclo rascunho-antes-da-revisão (flag ligada)', () => {
+  it('persiste o draft (veredito NULL) ANTES da primeira chamada a planReviewer.run() e materializa após o parecer', async () => {
+    const callOrder: string[] = []
+    let draftRow: { hasDraft: boolean; veredito: string | null; materializadoEm: boolean; consumidoEm: boolean } | null = null
+    let vereditoDuranteRun: string | null | undefined = undefined
+
+    const repository: Record<string, unknown> = {
+      getTask: vi.fn(async () => task()),
+      claimAnalysis: vi.fn(async () => true),
+      releaseAnalysisClaim: vi.fn(async () => { callOrder.push('releaseAnalysisClaim') }),
+      getPlanReviewEnabled: vi.fn(async () => true),
+      persistAnalysis: vi.fn(async () => {
+        callOrder.push('persistAnalysis')
+        draftRow = { hasDraft: true, veredito: null, materializadoEm: false, consumidoEm: false }
+      }),
+      getPlanReviewDraftState: vi.fn(async () => {
+        callOrder.push('getPlanReviewDraftState')
+        return draftRow
+      }),
+      materializeDraftForExecution: vi.fn(async () => {
+        callOrder.push('materializeDraftForExecution')
+        return { status: 'materialized', subtaskCount: 2 }
+      }),
+    }
+    const runner = { start: vi.fn(async () => PLAN_OUTCOME()) }
+    const run = vi.fn(async () => {
+      callOrder.push('planReviewer.run')
+      vereditoDuranteRun = draftRow?.veredito
+      return { status: 'revised' as const, plan: {}, model: 'm-revisor', provider: 'p-revisor', sessionKey: null }
+    })
+    const coordinator = new TaskCoordinator(repository as unknown as TaskCoordinatorRepository, runner as never, new MessageBus(), {
+      planReviewer: { run },
+    })
+
+    await coordinator.handle(createQueueMessage({ type: 'TASK_RESUME_REQUESTED', taskId: 'task-900', executionId: 'source-exec', payload: {} }))
+
+    expect(repository.persistAnalysis).toHaveBeenCalledTimes(1)
+    expect(draftRow).not.toBeNull()
+    expect(vereditoDuranteRun).toBeNull()
+    expect(callOrder).toEqual([
+      'persistAnalysis',
+      'getPlanReviewDraftState',
+      'planReviewer.run',
+      'materializeDraftForExecution',
+      'releaseAnalysisClaim',
+    ])
+  })
+
+  it('exceção do revisor após persistência não perde o rascunho e segue fail-open até materializar', async () => {
+    let draftRow: { hasDraft: boolean; veredito: string | null } | null = null
+    const repository: Record<string, unknown> = {
+      getTask: vi.fn(async () => task()),
+      claimAnalysis: vi.fn(async () => true),
+      releaseAnalysisClaim: vi.fn(async () => {}),
+      getPlanReviewEnabled: vi.fn(async () => true),
+      persistAnalysis: vi.fn(async () => {
+        draftRow = { hasDraft: true, veredito: null }
+      }),
+      getPlanReviewDraftState: vi.fn(async () => draftRow),
+      materializeDraftForExecution: vi.fn(async () => ({ status: 'materialized', subtaskCount: 2 })),
+    }
+    const runner = { start: vi.fn(async () => PLAN_OUTCOME()) }
+    const run = vi.fn(async () => {
+      throw new Error('falha transitória do revisor')
+    })
+    const coordinator = new TaskCoordinator(repository as unknown as TaskCoordinatorRepository, runner as never, new MessageBus(), {
+      planReviewer: { run },
+    })
+
+    await coordinator.handle(createQueueMessage({ type: 'TASK_RESUME_REQUESTED', taskId: 'task-900', executionId: 'source-exec', payload: {} }))
+
+    expect(draftRow).toEqual({ hasDraft: true, veredito: null })
+    expect(repository.persistAnalysis).toHaveBeenCalledTimes(1)
+    expect(repository.materializeDraftForExecution).toHaveBeenCalledTimes(1)
+    expect(repository.releaseAnalysisClaim).toHaveBeenCalledTimes(1)
+  })
+})
+
 // --- AnalysisSessionRecoveryReconciler: recuperação nunca abre revisão e só anuncia ready com subtarefas ---
 
 const taskRec: TaskSnapshot = {
