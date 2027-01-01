@@ -56,6 +56,12 @@ type LimitWaitReasonCode = 'provider_limit' | 'global_limit' | 'project_limit'
  */
 const REVIEW_CAPACITY_WAIT_REASON_CODE = 'review_capacity_wait'
 
+/**
+ * Motivo de espera da revisão de plano (postdeploy-30836170 / subtarefa 2).
+ * Mesmo valor de `PLAN_REVIEW_CAPACITY_WAIT_REASON` em `src/review/PlanReviewRunner.ts`.
+ */
+const PLAN_REVIEW_CAPACITY_WAIT_REASON_CODE = 'plan_review_capacity_wait'
+
 interface LimitWaitRow extends RowDataPacket {
   tarefa_id: number
   projeto_id: number | null
@@ -513,6 +519,9 @@ export class OrphanCapacityQueueReconciler {
     const reviewResult = await this.resumeReviewCapacityWaits()
     result.resumed += reviewResult.resumed
     result.alerts += reviewResult.alerts
+    const planReviewResult = await this.resumePlanReviewCapacityWaits()
+    result.resumed += planReviewResult.resumed
+    result.alerts += planReviewResult.alerts
     return result
   }
 
@@ -687,6 +696,75 @@ export class OrphanCapacityQueueReconciler {
   }
 
   /**
+   * Esperas de capacidade da REVISÃO DE PLANO (postdeploy-30836170 / subtarefa 2):
+   * espelha `resumeReviewCapacityWaits` para `capacity_wait_phase = 'plan_review'`.
+   * Reavalia contra o mesmo domínio que grava os leases `phase='plan_review'`
+   * (`providerCapacityDecision` fase `'plan_review'`, cadeia `'MONITOR'`),
+   * deduplicando o wake no outbox, com alerta único após 30min e limpeza
+   * segura de facts `plan_review` residuais quando a capacidade volta.
+   */
+  private async resumePlanReviewCapacityWaits(): Promise<{ resumed: number; alerts: number }> {
+    const result = { resumed: 0, alerts: 0 }
+    let rows: LimitWaitRow[]
+    try {
+      const [rawRows] = await this.pool.query<LimitWaitRow[]>(`
+        SELECT t.id AS tarefa_id, t.projeto_id, NULL AS requested_at, 'waiting' AS status,
+               COALESCE(t.external_id, CAST(t.id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci) AS task_external_id,
+               f.capacity_wait_since AS wait_since,
+               f.capacity_wait_retry_at AS retry_at,
+               f.capacity_wait_alert_at AS alert_at,
+               f.capacity_wait_phase AS wait_phase,
+               f.capacity_wait_provider AS wait_provider,
+               f.capacity_wait_reason_code AS reason_code
+          FROM task_runtime_facts f
+          INNER JOIN tarefas t ON t.id = f.tarefa_id
+         WHERE f.capacity_wait_phase = 'plan_review'
+           AND f.capacity_wait_reason_code = '${PLAN_REVIEW_CAPACITY_WAIT_REASON_CODE}'
+           AND f.terminal_status IS NULL
+           AND t.paused_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM bloqueios b WHERE b.tarefa_id = t.id AND b.resolved_at IS NULL)
+           AND (f.capacity_wait_retry_at IS NULL OR f.capacity_wait_retry_at <= NOW())
+         ORDER BY f.capacity_wait_since ASC, t.id ASC
+         LIMIT 100
+      `)
+      rows = Array.isArray(rawRows) ? rawRows : []
+    } catch (error) {
+      console.error('[Motor v3] Falha ao listar esperas de capacidade da revisão de plano:', this.errorMessage(error))
+      return result
+    }
+    for (const row of rows) {
+      try {
+        if (await this.hasCapacityForWait(row)) {
+          if (await this.requeueCapacityWait(row, PLAN_REVIEW_CAPACITY_WAIT_REASON_CODE, 'plan_review_capacity_resumed')) {
+            result.resumed++
+            // Limpa o fact plan_review residual com guarda de fase/motivo e
+            // mantém o damping para evitar reavaliação imediata no mesmo ciclo.
+            await this.pool.query(
+              `UPDATE task_runtime_facts
+                  SET capacity_wait_phase = NULL,
+                      capacity_wait_reason_code = NULL,
+                      capacity_wait_provider = NULL,
+                      capacity_wait_since = NULL,
+                      capacity_wait_retry_at = DATE_ADD(NOW(), INTERVAL 2 MINUTE),
+                      capacity_wait_alert_at = NULL,
+                      updated_at = NOW()
+                WHERE tarefa_id = ?
+                  AND capacity_wait_phase = 'plan_review'
+                  AND capacity_wait_reason_code = ?`,
+              [row.tarefa_id, PLAN_REVIEW_CAPACITY_WAIT_REASON_CODE],
+            )
+          }
+          continue
+        }
+        if (await this.maybeAlertProlongedLimitWait(row)) result.alerts++
+      } catch (error) {
+        console.error(`[Motor v3] Falha ao reavaliar espera de capacidade da revisão de plano da tarefa ${row.tarefa_id}:`, this.errorMessage(error))
+      }
+    }
+    return result
+  }
+
+  /**
    * Reavalia a capacidade do escopo da espera espelhando a SQL do próprio
    * claim (sem bloquear configuração): contagens de subtarefas DEV ativas ou
    * análises em andamento para global/project, e `providerCapacityDecision`
@@ -700,6 +778,7 @@ export class OrphanCapacityQueueReconciler {
     // `review_count` ao total do provider (migration 0124/task-p2-1234), então
     // não há contagem paralela aqui; apenas espelha a fase na decisão e usa a
     // cadeia correta (revisão pertence à cadeia ANALYST do projeto — D4).
+    const isPlanReview = waitPhase === 'plan_review'
     const isReview = waitPhase === 'review'
     const isAnalysis = waitPhase === 'analysis'
     if (row.reason_code === 'global_limit' || row.reason_code === 'project_limit') {
@@ -744,7 +823,7 @@ export class OrphanCapacityQueueReconciler {
         `SELECT model, provider FROM project_model_selection
           WHERE project_slug = (SELECT slug FROM projetos_captados WHERE id = ?)
             AND tipo = ? AND enabled = 1 ORDER BY ordem ASC`,
-        [row.projeto_id, isReview || isAnalysis ? 'ANALYST' : 'DEV'],
+        [row.projeto_id, isPlanReview ? 'MONITOR' : isReview || isAnalysis ? 'ANALYST' : 'DEV'],
       )
       const providers = new Set<string>()
       for (const modelRow of modelRows) {
@@ -760,7 +839,7 @@ export class OrphanCapacityQueueReconciler {
       try {
         for (const candidate of providers) {
           const decision = await providerCapacityDecision(
-            connection, candidate, isReview ? 'review' : isAnalysis ? 'analysis' : 'development',
+            connection, candidate, isPlanReview ? 'plan_review' : isReview ? 'review' : isAnalysis ? 'analysis' : 'development',
           )
           if (decision.available) return true
         }
@@ -784,7 +863,7 @@ export class OrphanCapacityQueueReconciler {
       `UPDATE task_runtime_facts
           SET capacity_wait_alert_at = NOW(), updated_at = NOW()
         WHERE tarefa_id = ?
-          AND capacity_wait_reason_code IN ('provider_limit', 'global_limit', 'project_limit', 'review_capacity_wait', 'deploy_swap', 'urgent_in_flight')
+          AND capacity_wait_reason_code IN ('provider_limit', 'global_limit', 'project_limit', 'review_capacity_wait', 'plan_review_capacity_wait', 'deploy_swap', 'urgent_in_flight')
           AND capacity_wait_alert_at IS NULL`,
       [row.tarefa_id],
     )
@@ -923,7 +1002,7 @@ export class OrphanCapacityQueueReconciler {
 
   private async requeueCapacityWait(
     row: CooldownWaitRow | LimitWaitRow,
-    reasonCode: 'model_cooldown' | 'deploy_drain' | 'deploy_swap' | 'urgent_in_flight' | LimitWaitReasonCode | 'review_capacity_wait',
+    reasonCode: 'model_cooldown' | 'deploy_drain' | 'deploy_swap' | 'urgent_in_flight' | LimitWaitReasonCode | 'review_capacity_wait' | 'plan_review_capacity_wait',
     event: string,
   ): Promise<boolean> {
     const connection = await this.pool.getConnection()
