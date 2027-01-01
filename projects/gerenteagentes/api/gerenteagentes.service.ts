@@ -2990,7 +2990,7 @@ export class GerenteAgentesService {
             this.motorHttpUrl,
           );
           if (resp.ok) {
-            const motorTask = JSON.parse(resp.body) as { status?: string; subtasks?: unknown[]; recoveryEligibility?: unknown; capacityWait?: unknown };
+            const motorTask = JSON.parse(resp.body) as { status?: string; subtasks?: unknown[]; recoveryEligibility?: unknown; capacityWait?: unknown; runningHonesty?: unknown };
             return {
               ...anexarDependencias(tarefa),
               // Os campos normalizados vêm DEPOIS do spread da linha crua para
@@ -3002,12 +3002,16 @@ export class GerenteAgentesService {
               contextMetrics: contextoMetricsPara(Number(tarefa.id)),
               ...(motorTask.recoveryEligibility !== undefined ? { recoveryEligibility: motorTask.recoveryEligibility } : {}),
               ...(motorTask.capacityWait !== undefined ? { capacityWait: motorTask.capacityWait } : {}),
+              // task-p2-1422 (subtarefa 2): honestidade da fila aditiva — quem deriva
+              // `status` continua sendo o resolver do motor; aqui só se repassa a pior
+              // classificação tri-estado das subtarefas running (ou null quando ausente).
+              runningHonesty: motorTask.runningHonesty ?? null,
             };
           }
         } catch {
           // Se falhar, usa status padrão (fallback)
         }
-        return { ...anexarDependencias(tarefa), ...this.camposTarefaVisiveis(tarefa), ...origemPara(tarefa), status: 'planned', subtaskCount: 0, contextMetrics: contextoMetricsPara(Number(tarefa.id)), recoveryEligibility: null, capacityWait: null };
+        return { ...anexarDependencias(tarefa), ...this.camposTarefaVisiveis(tarefa), ...origemPara(tarefa), status: 'planned', subtaskCount: 0, contextMetrics: contextoMetricsPara(Number(tarefa.id)), recoveryEligibility: null, capacityWait: null, runningHonesty: null };
       }),
     );
     

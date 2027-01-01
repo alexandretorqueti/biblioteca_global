@@ -217,3 +217,18 @@ describe("CockpitTelemetryBar — barra de telemetria superior do cockpit", () =
     expect(screen.getByTestId("btn-monitor-pause")).toBeDisabled()
   })
 })
+
+describe("CockpitTelemetryBar — sinalização de tarefas sem dono (ST3 pós-deploy)", () => {
+  it("ativa em paralelo exclui ownerless e o contador é sinalizado à parte", () => {
+    render(<CockpitTelemetryBar {...BASE_PROPS} ativasParalelo={2} ownerless={1} />)
+
+    const counter = screen.getByTestId("telemetry-counters-ativas")
+    expect(counter.textContent).toContain("2 ativas em paralelo")
+    expect(counter.textContent).toContain("1 sem dono")
+  })
+
+  it("regressão: sem ownerless o texto permanece idêntico ao atual", () => {
+    render(<CockpitTelemetryBar {...BASE_PROPS} ativasParalelo={0} ownerless={0} />)
+    expect(screen.getByTestId("telemetry-counters-ativas").textContent).toBe("0 ativas em paralelo")
+  })
+})

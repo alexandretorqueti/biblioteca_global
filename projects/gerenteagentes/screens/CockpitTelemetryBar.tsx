@@ -44,6 +44,8 @@ export interface CockpitTelemetryBarProps {
   totalSubtarefas: number
   /** Tarefas cujo campo `capacityWait` está presente agora. */
   aguardandoCapacidade: number
+  /** Rodando sem dono (runningHonesty.state === 'ownerless') — sai das ativas e é sinalizado à parte. Opcional p/ retrocompatibilidade. */
+  ownerless?: number
   /** Tarefas cujo `recoveryEligibility.state === "eligible"` agora. */
   elegiveisRecuperacao: number
   /** Estado persistido do Monitor (GET /motor-state → monitorActive). */
@@ -106,7 +108,7 @@ export default function CockpitTelemetryBar(props: CockpitTelemetryBarProps): Re
   // Quebra da proposta (≤900px): separadores saem, grupo de controles ocupa a
   // linha inteira e a barra se reorganiza por flex-wrap (sem overflow).
   const narrow = useMediaQuery(theme.breakpoints.down("md"))
-  const { motorActive, connection, totalTarefas, ativasParalelo, bloqueadas, totalSubtarefas, aguardandoCapacidade, elegiveisRecuperacao, monitorActive = true, bulkAction = null, onPauseMotor, onResumeMotor, onPauseMonitor, onResumeMonitor } = props
+  const { motorActive, connection, totalTarefas, ativasParalelo, bloqueadas, totalSubtarefas, aguardandoCapacidade, ownerless = 0, elegiveisRecuperacao, monitorActive = true, bulkAction = null, onPauseMotor, onResumeMotor, onPauseMonitor, onResumeMonitor } = props
   // Motor ativo exige confirmação do canal map (connection === "open");
   // motorActive === null (GET /motor-state pendente/falhou) é estado separado de
   // pausado: sem sinal confirmado não se anuncia pausado nem online.
@@ -163,10 +165,10 @@ export default function CockpitTelemetryBar(props: CockpitTelemetryBarProps): Re
           {`${formatarNumero(totalTarefas)} ${pluralizarPtBr(totalTarefas, "tarefa", "tarefas")}`}
         </Typography>
       </Tooltip>
-      <Tooltip title="Tarefas em execução agora (running/analyzing/motor_fix), via payload de motor.activity.updated e eventos task.*">
+      <Tooltip title={`Tarefas em execução agora (running/analyzing/motor_fix)${ownerless > 0 ? ` — excluindo ${ownerless} sem dono (runningHonesty.state='ownerless')` : ""}, via payload de motor.activity.updated e eventos task.*`}>
         <span style={{ display: "inline-flex", alignItems: "center" }}>
           <Typography variant="caption" fontFamily={COCKPIT_SURFACE.fontMono} fontSize={12} noWrap sx={{ color: COCKPIT_TELEMETRY.counters.ativas }} data-testid="telemetry-counters-ativas">
-            {`${formatarNumero(ativasParalelo)} ${pluralizarPtBr(ativasParalelo, "ativa em paralelo", "ativas em paralelo")}`}
+            {`${formatarNumero(ativasParalelo)} ${pluralizarPtBr(ativasParalelo, "ativa em paralelo", "ativas em paralelo")}${ownerless > 0 ? ` · ${ownerless} sem dono` : ""}`}
           </Typography>
         </span>
       </Tooltip>
