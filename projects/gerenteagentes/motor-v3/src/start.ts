@@ -74,6 +74,7 @@ import { TaskAdjustmentConsumer, TASK_ADJUSTMENT_REQUESTED } from './adjustment/
 import { ProjectGenerationWorker, GenerationClaimReconciler, GenerationTelegramNotifier } from './generation/index.js'
 import { FeatureSyncReconciler } from './features/feature-sync-reconciler.js'
 import { PostDeployYieldReconciler } from './monitor/PostDeployYieldReconciler.js'
+import { PostDeploySessionWatchdog } from './monitor/PostDeploySessionWatchdog.js'
 import { createReconcilerSyncConflictHook } from './features/feature-sync-reconciler-hook.js'
 import { createFeatureFixExhaustedHook } from './features/feature-fix-exhausted.js'
 import { AmbienteTesteReconciler } from './features/ambiente-teste-reconciler.js'
@@ -162,6 +163,7 @@ let deployOrphanBatchReconcilerTimer: NodeJS.Timeout | null = null
 let postDeployResumeTimer: NodeJS.Timeout | null = null
 // task-p2-1385 subtarefa 4: reconciliador do yield pós-deploy por reativação do pipeline.
 let postDeployYieldReconciler: PostDeployYieldReconciler | null = null
+let postDeploySessionWatchdog: PostDeploySessionWatchdog | null = null
 // Ciclo endurecido do reconciliador de batches órfãos (incidente 19/11):
 // try/catch independentes por fase + contagem de falhas consecutivas +
 // alerta Telegram. Instância única de processo (sobrevive a trocas de
@@ -1532,6 +1534,10 @@ async function start() {
       })
       postDeployYieldReconciler.start()
     }
+    if (postDeployVerifier && !postDeploySessionWatchdog) {
+      postDeploySessionWatchdog = new PostDeploySessionWatchdog(pool, postDeployVerifier)
+      postDeploySessionWatchdog.start()
+    }
     // task-p2-1168 (GF9): reconciliador da varredura base→feat (D12). A passada
     // única no boot roda antes do ciclo de órfãos de deploy para cobrir o crash
     // da instância anterior entre deploy confirmado e varredura completa; o
@@ -2521,6 +2527,7 @@ async function stopDurableServices(): Promise<void> {
   projectGenerationWorker?.stop()
   generationClaimReconciler?.stop()
   postDeployYieldReconciler?.stop() // task-p2-1385 subtarefa 4
+  postDeploySessionWatchdog?.stop() // task-p2-1385 subtarefa 2
   featureSyncReconciler?.stop()
   ambienteTesteReconciler?.stop()
   reviewOutcomeReconciler?.stop()

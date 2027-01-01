@@ -67,6 +67,14 @@ export {
 } from './MonitorSolutionCatalog.js'
 export { PostDeployVerifier, resolvePostDeployQueueName, POSTDEPLOY_QUEUE_ENV, POSTDEPLOY_QUEUE_DEFAULT } from './PostDeployVerifier.js'
 export {
+  PostDeploySessionWatchdog,
+  postdeployWatchdogCorrelationAnchor,
+  type PostDeploySessionWatchdogOptions,
+  type StagnationRestartTarget,
+  type WatchdogAction,
+  type WatchdogDecision,
+} from './PostDeploySessionWatchdog.js'
+export {
   ActiveExecutionSweeper,
   type ActiveExecutionSweeperConfig,
   type ActiveExecutionSweepSummary,

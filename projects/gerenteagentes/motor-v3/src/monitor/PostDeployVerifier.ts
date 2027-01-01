@@ -9,6 +9,7 @@ import type { WorkerLauncher, WorkerResult } from '../worker-launcher/WorkerLaun
 import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
 import type { ConsoleHumanNotifier, MonitorHumanNotifier } from './HumanNotifier.js'
 import { PostDeployPromptResolver } from './PostDeployPromptResolver.js'
+import { postdeployWatchdogCorrelationAnchor, type WatchdogDecision } from './PostDeploySessionWatchdog.js'
 import { parsePostDeployVerdict, type PostDeployVerdict, type PostDeployFinding } from './PostDeployVerdictParser.js'
 import {
   classificarAlvoEfetivo,
@@ -1148,6 +1149,12 @@ export class PostDeployVerifier {
    * tenha semântica real (documentação da própria sonda).
    */
   private sessionProbe: ReturnType<typeof createPostDeploySessionProbe> | null = null
+  /**
+   * Estado intra-processo do watchdog de estagnação (task-p2-1385 subtarefa 2):
+   * último fingerprint observado por batch + ciclos consecutivos sem mudança.
+   */
+  private readonly watchdogStagnationState = new Map<string, { lastFingerprint: string | null; cyclesWithoutChange: number; lastObservedAtMs: number }>()
+  private readonly watchdogStagnantThreshold: number = Math.max(1, Math.trunc(Number(process.env.MOTOR_POSTDEPLOY_WATCHDOG_STAGNANT_CYCLES || 2)) || 2)
 
   /**
    * R1 (tarefa hardening verificacao-pos-deploy): teto de extensões de deadline
@@ -5925,6 +5932,142 @@ export class PostDeployVerifier {
       batchId,
       ...(extra as any),
     })
+  }
+
+  /**
+   * Decide progresso/estagnação para um batch candidato — consumido pelo PostDeploySessionWatchdog.
+   * Regras herdadas da classe R1 (ambiguidade jamais mata):
+   * - sessão ALIVE com fingerprint NOVO ⇒ 'progress' (renova heartbeat);
+   * - sessão ALIVE SEM sinal novo ou mesmo fingerprint por >= threshold ciclos ⇒ 'stagnant_restart';
+   * - dead/done/unknown/no-console ⇒ 'noop' (outros mecanismos cuidam: veredito, resgate órfão,
+   *   gate de lane; o watchdog não decide morte nem inventa progresso).
+   */
+  async evaluateWatchdogStagnation(batchId: string, nowMs: number): Promise<WatchdogDecision> {
+    const key = String(batchId ?? '').trim()
+    if (!key) return { action: 'noop', reason: 'batch_id_vazio' }
+
+    let row: (RowDataPacket & { session_key: string | null }) | undefined
+    try {
+      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; pv_status: string; session_key: string | null }>>(
+        `SELECT pv.batch_id,
+                pv.status AS pv_status,
+                COALESCE(NULLIF(pv.monitor_session_key, ''), NULLIF(pv.session_key_expected, '')) AS session_key
+           FROM motor_postdeploy_verifications pv
+          WHERE pv.batch_id = ? AND pv.status = 'running'`,
+        [key],
+      )
+      row = Array.isArray(rows) ? rows[0] : undefined
+    } catch (error) {
+      console.warn(`[PostDeployVerifier] Watchdog — falha ao ler verificação ${key}:`, error instanceof Error ? error.message : String(error))
+      return { action: 'noop', reason: 'leitura_falhou' }
+    }
+    const sessionKey = String(row?.session_key ?? '').trim()
+    if (!row || !sessionKey) return { action: 'noop', reason: 'verificacao_inexistente_ou_sem_sessao' }
+
+    const agentId = await this.resolveProbeAgentId(sessionKey, key)
+
+    let probeResult: PostDeploySessionProbeResult | null = null
+    try {
+      probeResult = await this.sessionProbeFor().probe({ sessionId: '', sessionKey, agentId })
+    } catch {
+      return { action: 'noop', reason: 'sonda_indisponivel' }
+    }
+
+    const state = this.watchdogStagnationState.get(key) ?? { lastFingerprint: null, cyclesWithoutChange: 0, lastObservedAtMs: nowMs }
+
+    if (probeResult?.status === 'alive') {
+      const fp = typeof probeResult.activityFingerprint === 'string' && probeResult.activityFingerprint.length > 0
+        ? probeResult.activityFingerprint
+        : null
+      if (fp !== null && fp !== state.lastFingerprint) {
+        this.watchdogStagnationState.set(key, { lastFingerprint: fp, cyclesWithoutChange: 0, lastObservedAtMs: nowMs })
+        return { action: 'progress', reason: `fingerprint_mudou(${String(state.lastFingerprint ?? '').slice(0, 8)}→${fp.slice(0, 8)})` }
+      }
+      const nextCount = state.cyclesWithoutChange + 1
+      this.watchdogStagnationState.set(key, { lastFingerprint: state.lastFingerprint, cyclesWithoutChange: nextCount, lastObservedAtMs: nowMs })
+      if (nextCount >= this.watchdogStagnantThreshold) {
+        return { action: 'stagnant_restart', reason: `sessao_alive_sem_progresso_${nextCount}_ciclos`, consecutiveCyclesWithoutChange: nextCount }
+      }
+      return { action: 'noop', reason: `aguardando_threshold(${nextCount}/${this.watchdogStagnantThreshold})` }
+    }
+
+    this.watchdogStagnationState.delete(key)
+    return { action: 'noop', reason: probeResult ? `status_${probeResult.status}` : 'sonda_nula' }
+  }
+
+  /**
+   * Restart por estagnação — primitiva canônica completa:
+   * 1. abort best-effort da sessão estagnada no Console;
+   * 2. purga leases órfãs do batch (prefixo exato);
+   * 3. CAS re-pend com retry_count+1 via cremateOrTerminalizeClaim ('cremated') ou terminal failed;
+   * 4. reemissão DEPLOY_BATCH_SUCCEEDED {retry:true} ancorada em postdeployWatchdogCorrelationAnchor(batchId)+epoch;
+   * 5. evento postdeploy_watchdog_stagnant_restart + linha no operation_log.
+   */
+  async restartStagnatedPostDeployBatch(
+    batchId: string,
+    decision: WatchdogDecision,
+  ): Promise<'restarted' | 'skipped'> {
+    const key = String(batchId ?? '').trim()
+    if (!key) return 'skipped'
+
+    try {
+      const [rows] = await this.pool.query<Array<RowDataPacket & { session_key: string | null }>>(
+        `SELECT COALESCE(NULLIF(monitor_session_key,''), NULLIF(session_key_expected,'')) AS session_key
+           FROM motor_postdeploy_verifications
+          WHERE batch_id = ? AND status = 'running'`,
+        [key],
+      )
+      const sessionKey = Array.isArray(rows) && rows[0]?.session_key ? String(rows[0].session_key).trim() : ''
+      const agentId = sessionKey ? await this.resolveProbeAgentId(sessionKey, key) : ''
+      if (sessionKey && typeof (this.rescueConsoleApi as any)?.abortSession === 'function') {
+        await (this.rescueConsoleApi as any).abortSession({ sessionId: '', sessionKey, agentId })
+      }
+    } catch {
+      // abort é best-effort; o re-pend acontece mesmo sem ele.
+    }
+
+    await this.purgeStaleMonitorLeases(key)
+    const cremationOutcome = await this.cremateOrTerminalizeClaim(key)
+    if (cremationOutcome !== 'cremated') return 'skipped'
+
+    const nowMs = Date.now()
+    const requeueAtMs = nowMs + this.yieldRequeueDelayMs
+    let primaryTaskId = key
+    try {
+      const tasks = await this.loadBatchTasks(key)
+      primaryTaskId = String(tasks[0]?.task_id ?? '').trim() || key
+    } catch {
+      // fallback para key
+    }
+    const retryMessage = createQueueMessage({
+      type: 'DEPLOY_BATCH_SUCCEEDED',
+      taskId: primaryTaskId,
+      executionId: boundedPostdeployId(`postdeploy-watchdog-${key}-${nowMs}`),
+      correlationId: `${postdeployWatchdogCorrelationAnchor(key)}${nowMs}`,
+      causationId: undefined,
+      timestamp: new Date(requeueAtMs).toISOString(),
+      payload: { batchId: key, retry: true },
+    })
+    try {
+      await this.insertRetryOutbox(this.pool, retryMessage, { respectMessageTimestamp: true })
+    } catch (error) {
+      console.error(`[PostDeployVerifier] Watchdog — falha ao re-enfileirar ${key}:`, error instanceof Error ? error.message : String(error))
+    }
+
+    await this.safeRecord(key, 'postdeploy_watchdog_stagnant_restart', {
+      batchId: key,
+      decisionReason: decision.reason ?? '(sem motivo)',
+      consecutiveCyclesWithoutChange: decision.consecutiveCyclesWithoutChange ?? null,
+      cremationOutcome,
+      requeuedWithTimestamp: new Date(requeueAtMs).toISOString(),
+    })
+    await this.logOperation(key, 'decision', 'executed', retryMessage, {
+      reasonCode: 'postdeploy_watchdog_stagnant_restart',
+      result: { batchId: key, decisionReason: decision.reason ?? null, consecutiveCyclesWithoutChange: decision.consecutiveCyclesWithoutChange ?? null },
+    })
+
+    this.watchdogStagnationState.delete(key)
+    return 'restarted'
   }
 
   private async logError(reasonCode: string, message: QueueMessage): Promise<void> {
