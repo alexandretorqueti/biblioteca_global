@@ -4,10 +4,25 @@ export interface SqlQueryable {
   query: Pool['query']
 }
 
-export type DerivedTaskStatus =
-  | 'draft' | 'planned' | 'analyzing' | 'awaiting_clarification' | 'awaiting_interaction'
-  | 'ready' | 'running' | 'paused' | 'completed' | 'closed' | 'deployed'
-  | 'blocked' | 'motor_fix' | 'failed' | 'cancelled'
+export const DERIVED_TASK_STATUS_VALUES = [
+  'draft',
+  'planned',
+  'analyzing',
+  'awaiting_clarification',
+  'awaiting_interaction',
+  'ready',
+  'running',
+  'paused',
+  'completed',
+  'closed',
+  'deployed',
+  'blocked',
+  'motor_fix',
+  'failed',
+  'cancelled',
+] as const
+
+export type DerivedTaskStatus = (typeof DERIVED_TASK_STATUS_VALUES)[number]
 
 interface TaskFactsRow extends RowDataPacket {
   id: number

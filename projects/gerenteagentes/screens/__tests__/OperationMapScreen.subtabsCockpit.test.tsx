@@ -201,6 +201,33 @@ describe("Camada 2c — chat real com delivery state e cursor de rolagem", () =>
     // Mensagens recebidas sem entrega registrada não ganham rótulo de entrega.
     expect(screen.queryByTestId("operation-chat-delivery-999")).not.toBeInTheDocument()
   })
+
+  it("conta code points no helperText e bloqueia envio quando excede 8000 code points", async () => {
+    renderScreen()
+    await abrirAba("Chat")
+    await screen.findByTestId("operation-chat-history")
+
+    const input = screen.getByTestId("operation-chat-input")
+    fireEvent.change(input, { target: { value: "a".repeat(8001) } })
+    expect(screen.getByText(/8001\/8000/)).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole("button", { name: /Enviar/ }))
+    expect(await screen.findByText(/no máximo 8\.000 caracteres/i)).toBeInTheDocument()
+    expect(chamadas).not.toContain(`POST /gerenteagentes/tarefas/${TASK_ID}/chat`)
+  })
+
+  it("conta 4001 emoji como 4001/8000 code points e permite envio", async () => {
+    renderScreen()
+    await abrirAba("Chat")
+    await screen.findByTestId("operation-chat-history")
+
+    const input = screen.getByTestId("operation-chat-input")
+    fireEvent.change(input, { target: { value: "😀".repeat(4001) } })
+    expect(screen.getByText(/4001\/8000/)).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole("button", { name: /Enviar/ }))
+    await waitFor(() => expect(chamadas).toContain(`POST /gerenteagentes/tarefas/${TASK_ID}/chat`))
+  })
 })
 
 describe("Camada 2c — sub-aba Atividade & Logs com limpeza de ruído", () => {

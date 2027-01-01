@@ -1,4 +1,26 @@
 import { Injectable, Inject, Logger, NotFoundException, BadRequestException, ConflictException, UnprocessableEntityException, ServiceUnavailableException, Optional } from '@nestjs/common';
+import type { DerivedTaskStatus } from '../motor-v3/src/status/DerivedTaskStatus';
+
+// Espelho fiel de motor-v3/src/status/DerivedTaskStatus.ts (a API roda CJS e
+// não importa motor-v3 ESM em runtime). Paridade travada por teste.
+export const DERIVED_TASK_STATUS_VALUES: readonly DerivedTaskStatus[] = [
+  'draft',
+  'planned',
+  'analyzing',
+  'awaiting_clarification',
+  'awaiting_interaction',
+  'ready',
+  'running',
+  'paused',
+  'completed',
+  'closed',
+  'deployed',
+  'blocked',
+  'motor_fix',
+  'failed',
+  'cancelled',
+];
+const DERIVED_TASK_STATUS_SET = new Set<string>(DERIVED_TASK_STATUS_VALUES);
 import { ConfigService } from '@nestjs/config';
 import { eq, desc, and, asc, lt, or, isNull, isNotNull, ne, like, inArray, notInArray, sql, type SQL } from 'drizzle-orm';
 import { request as httpRequest, type RequestOptions } from 'node:http';
@@ -2883,6 +2905,13 @@ export class GerenteAgentesService {
     projeto: ProjetoResumo,
     filtros?: { projetoId?: number; status?: string },
   ): Promise<Array<Record<string, unknown>>> {
+    const statusFiltro = typeof filtros?.status === 'string' ? filtros.status.trim() : undefined;
+    if (statusFiltro && !DERIVED_TASK_STATUS_SET.has(statusFiltro)) {
+      throw new BadRequestException(
+        `Status inválido: ${statusFiltro}. Valores aceitos: ${DERIVED_TASK_STATUS_VALUES.join(', ')}`,
+      );
+    }
+
     const db = await this.dbDoMotor();
     
     // Busca todas as tarefas (com filtros opcionais)
@@ -2982,6 +3011,10 @@ export class GerenteAgentesService {
       }),
     );
     
+    if (statusFiltro) {
+      return tarefasComStatus.filter((tarefa) => tarefa.status === statusFiltro);
+    }
+
     return tarefasComStatus;
   }
 
@@ -4034,10 +4067,23 @@ export class GerenteAgentesService {
 
     if (!verificacao.emProducao) {
       const faltantes = Array.isArray(verificacao.faltantes)
-        ? (verificacao.faltantes as Array<{ arquivo?: string; commit?: string; motivo?: string }>)
-            .filter(f => f && typeof f === 'object' && typeof f.motivo === 'string')
-            .slice(0, 12)
-            .map(f => `${f.arquivo || f.commit || '-'}: ${String(f.motivo ?? '').trim()}`.replace(/\s+$/, ''))
+        ? (() => {
+            // task-1447 subtarefa 1: deduplicar por arquivo|commit|motivo (primeira
+            // ocorrência) ANTES do slice — o motor já deduplica desde cacca72d, mas a
+            // API consome qualquer versão e a mensagem ficava repetida (incidente
+            // confirm-deploy 4× "package.json: conteúdo diverge do ref de produção").
+            const vistos = new Set<string>();
+            return (verificacao.faltantes as Array<{ arquivo?: string; commit?: string; motivo?: string }>)
+              .filter(f => f && typeof f === 'object' && typeof f.motivo === 'string')
+              .filter(f => {
+                const chave = `${f.arquivo ?? ''}|${f.commit ?? ''}|${f.motivo ?? ''}`;
+                if (vistos.has(chave)) return false;
+                vistos.add(chave);
+                return true;
+              })
+              .slice(0, 12)
+              .map(f => `${f.arquivo || f.commit || '-'}: ${String(f.motivo ?? '').trim()}`.replace(/\s+$/, ''));
+          })()
         : [];
       const resumoFaltantes = faltantes.length > 0 ? ` — faltantes: ${faltantes.join('; ')}` : '';
       throw new BadRequestException(`Tarefa ainda não deployada${resumoFaltantes}`);
@@ -4295,12 +4341,15 @@ export class GerenteAgentesService {
     // (POST com payload ausente). A validação precede qualquer dereferência
     // de `texto.replace` para que a falha seja HTTP 400, nunca TypeError/500.
     if (typeof texto !== 'string' || !texto.trim()) {
-      throw new BadRequestException('A mensagem deve conter entre 1 e 8.000 caracteres');
+      throw new BadRequestException('A mensagem não pode ser vazia');
     }
     const db = await this.dbDoMotor();
     const normalizedText = texto.replace(/\r\n/g, '\n').trim();
-    if (!normalizedText || normalizedText.length > 8000) {
-      throw new BadRequestException('A mensagem deve conter entre 1 e 8.000 caracteres');
+    if (!normalizedText) {
+      throw new BadRequestException('A mensagem não pode ser vazia');
+    }
+    if (Array.from(normalizedText).length > 8000) {
+      throw new BadRequestException('A mensagem deve conter no máximo 8.000 caracteres');
     }
     if (modo !== 'normal' && modo !== 'solicitar_pausa') {
       throw new BadRequestException('Modo de chat inválido');
@@ -6257,6 +6306,28 @@ export class GerenteAgentesService {
       };
     }
 
+    // Projetos standalone vivem fora do caminho da ISA e não precisam de
+    // provisionamento no core (plataforma_projeto_id pode permanecer NULL).
+    const [motorConfigLayout] = await db
+      .select({ projectLayout: projetoMotorConfig.projectLayout })
+      .from(projetoMotorConfig)
+      .where(eq(projetoMotorConfig.projetoId, projetoCaptado.id))
+      .limit(1);
+
+    if (motorConfigLayout?.projectLayout === 'standalone') {
+      const missao = await this.dispararMissaoSetup(db, projetoCaptado, 0);
+      const geracao = await this.iniciarGeracaoProjeto(projeto, projetoCaptadoId);
+      return {
+        projetoId: projetoCaptado.id,
+        plataformaProjetoId: null,
+        ...(missao ? { missao } : {}),
+        geracao,
+        message: projetoCaptado.setupStatus === 'verified'
+          ? 'Projeto standalone já verificado'
+          : 'Desenvolvimento iniciado (standalone sem provisionamento na plataforma)',
+      };
+    }
+
     // Chamar ProvisionService para criar o projeto no core
     // (cliente dono + dono da plataforma como admin em todos os projetos)
     const ownerUserId = Number(this.configService.get<string>('PLATAFORMA_OWNER_USER_ID') ?? '1')
@@ -6306,7 +6377,7 @@ export class GerenteAgentesService {
     db: Awaited<ReturnType<GerenteAgentesService['dbDoProjeto']>>,
     projetoCaptado: typeof projetosCaptados.$inferSelect,
     plataformaProjetoId: number,
-  ): Promise<{ tarefaId: number; motorId: string; nova: boolean }> {
+  ): Promise<{ tarefaId: number; motorId: string; nova: boolean } | null> {
     const motorId = `setup-${projetoCaptado.slug}`;
     const registrarFalha = async (mensagem: string): Promise<never> => {
       await db.update(projetosCaptados).set({
@@ -6323,6 +6394,7 @@ export class GerenteAgentesService {
       const [verificada] = await db.select({ id: tarefas.id }).from(tarefas)
         .where(eq(tarefas.externalId, motorId)).limit(1);
       if (verificada) return { tarefaId: verificada.id, motorId, nova: false };
+      return null;
     }
 
     await db.update(projetosCaptados).set({

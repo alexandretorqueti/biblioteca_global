@@ -114,6 +114,7 @@ function fakeEnvironment(options: FakeOptions = {}) {
     error: options.workerResult?.error,
     attempts: options.workerResult?.attempts ?? 1,
     model: options.workerResult?.model ?? 'gpt-5.6-sol',
+    ...(options.workerResult?.sessionHandedOff !== undefined ? { sessionHandedOff: options.workerResult.sessionHandedOff } : {}),
   }))
   if (options.workerError) executeTask.mockRejectedValueOnce(options.workerError)
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -698,5 +699,31 @@ describe('MonitorResolutionConsumer — contagem honesta de reuso (subtarefa 2)'
     } finally {
       warnSpy.mockRestore()
     }
+  })
+
+  it('trata sessionHandedOff=true sem parsear veredito, mantendo bloqueio ativo e notificando sessão viva', async () => {
+    const env = fakeEnvironment({
+      workerResult: {
+        success: false,
+        sessionHandedOff: true,
+        attempts: 1,
+        model: 'gpt-5.6-sol',
+        error: 'Sessão anterior com run ativo; retomada transferida ao reconciliador',
+        response: VEREDITO_RESOLVIDO,
+      },
+    })
+
+    await env.consumer.handle(blockedMessage())
+
+    const eventNames = env.events.map(e => e.evento)
+    expect(eventNames).toContain('monitor_resolution_handed_off')
+    expect(eventNames).not.toContain('monitor_resolution_unblocked')
+    expect(eventNames).not.toContain('monitor_resolution_kept_blocked')
+    expect(eventNames).not.toContain('monitor_resolution_finished')
+    expect(env.queries.some(q => q.sql.includes('UPDATE bloqueios SET resolved_at'))).toBe(false)
+    expect(env.notifier.notify).toHaveBeenCalledTimes(1)
+    expect(env.notifier.notify).toHaveBeenCalledWith(expect.objectContaining({
+      summary: expect.stringMatching(/segue viva/i),
+    }))
   })
 })

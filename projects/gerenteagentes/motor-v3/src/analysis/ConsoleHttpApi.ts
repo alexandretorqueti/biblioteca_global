@@ -28,6 +28,13 @@ export interface ConsoleHistoryActivityObserver {
 // descartando o progresso (incidente task-p2-1067/subtarefa 1603, 2026-11-25).
 const stoppedWithoutAnswer = new Set(['timeout'])
 
+// Status não-terminais emitidos pelo passthrough de `sessions.describe` do
+// Gateway (bloqueio 5499 / tarefa 1501): nesse endpoint o run ativo vem como
+// `status: 'running'` sem `hasActiveRun` e sem `endedAt` (somente o list injeta
+// `hasActiveRun`). Sem inferir `laneBusy`, o reconciliador injeta [RECOVERY]
+// em cima do run vivo e provoca EmbeddedAttemptSessionTakeoverError.
+const ACTIVE_RUN_STATUSES = new Set(['running', 'active', 'processing', 'in_progress'])
+
 export class ConsoleHttpApi implements AnalystConsole {
   private readonly pendingResponses = new Map<string, { messageIds: Set<string>; sentAt: number }>()
 
@@ -76,6 +83,9 @@ export class ConsoleHttpApi implements AnalystConsole {
     // para adiar o retry em vez de injetar mensagem no meio do run ativo — o
     // que provocava EmbeddedAttemptSessionTakeoverError em agente congestionado.
     const laneSignal = status.hasActiveRun === true ? { laneBusy: true } : {}
+    const describeShowsActiveRun = status.hasActiveRun !== false
+      && status.endedAt === undefined
+      && (ACTIVE_RUN_STATUSES.has(lowerStatus) || ACTIVE_RUN_STATUSES.has(lowerState))
     const raw = status as unknown as Record<string, unknown>
     const complete = !failed && (stopped || status.status === 'done' || status.status === 'idle' || status.state === 'done' || status.state === 'idle' || status.hasActiveRun === false || status.endedAt !== undefined)
     if (!complete && !failed) {
@@ -112,7 +122,15 @@ export class ConsoleHttpApi implements AnalystConsole {
           ...laneSignal,
         }
       }
-      return { isComplete: false, activity: this.activity(history.messages ?? []), ...laneSignal }
+      // Passthrough de `sessions.describe` do Gateway (bloqueio 5499 / tarefa
+      // 1501) expõe `status: 'running'` sem `hasActiveRun` e sem `endedAt`.
+      // Inferimos `laneBusy: true` somente aqui (após o detector de zumbi de
+      // overflow acima, preservando o caso 2286 / 2026-12-19).
+      return {
+        isComplete: false,
+        activity: this.activity(history.messages ?? []),
+        ...(describeShowsActiveRun ? { laneBusy: true } : laneSignal),
+      }
     }
     const history = await this.history(session)
     const marker = this.pendingResponses.get(this.sessionKey(session))

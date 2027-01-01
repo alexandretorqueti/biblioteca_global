@@ -1,3 +1,4 @@
+import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 
@@ -11,6 +12,39 @@ export type RemoteDeploymentStatus =
   | { state: 'success'; status: 'success'; diagnostic: string | null }
   | { state: 'failed'; status: `failed:${number}`; diagnostic: string | null }
   | { state: 'absent' | 'invalid'; status: string | null; diagnostic: string }
+
+/**
+ * Resolve `deployScript` sob `hostRepoRoot`, IGUAL ao caminho do start()
+ * blue-green com expectedCommit (o script é invocado via
+ * `bash <caminho-absoluto>`). Aceita as três formas canônicas — 'deploy.sh',
+ * './deploy.sh' e 'scripts/deploy.sh' (subdir análogo sempre resolvido sob
+ * hostRepoRoot) — e REJEITA path traversal:
+ *   - segmento '..' em qualquer parte da entrada;
+ *   - caminho absoluto que escaparia de hostRepoRoot após normalização.
+ * O `.replace(/^\//, '')` legado continua valendo como relativização; a
+ * validação final garante que o resultado resolvido começa com hostRepoRoot.
+ */
+export function resolveStandaloneDeployScript(deployScript: string, hostRepoRoot: string): string {
+  const trimmed = deployScript.trim()
+  if (!trimmed) throw new Error('Deploy standalone do tipo script exige deploy_script')
+  // Path traversal: segmento '..' em QUALQUER posição ⇒ rejeição explícita.
+  const segments = trimmed.split('/')
+  if (segments.includes('..')) throw new Error(`deploy_script com path traversal ('${trimmed}') não é permitido`)
+  // Caminho absoluto fora de hostRepoRoot após normalização ⇒ rejeição
+  // explícita (a mensagem cita o valor normalizado, sem vazar quoting).
+  const absoluteOutside = (() => {
+    try { return path.posix.isAbsolute(trimmed) && !path.posix.resolve(hostRepoRoot || '/', trimmed).startsWith(`${hostRepoRoot.replace(/\/$/, '')}/`) }
+    catch { return false }
+  })()
+  if (absoluteOutside) throw new Error(`deploy_script '${trimmed}' escapa de hostRepoRoot (${hostRepoRoot})`)
+  const relative = trimmed.replace(/^\//, '')
+  const resolved = path.posix.join(path.posix.normalize(hostRepoRoot), relative)
+  // Rede final: o caminho resolvido precisa começar com hostRepoRoot.
+  if (!resolved.startsWith(`${hostRepoRoot.replace(/\/$/, '')}/`)) {
+    throw new Error(`deploy_script '${trimmed}' não resolve dentro de hostRepoRoot (${hostRepoRoot})`)
+  }
+  return resolved
+}
 
 /** Adaptador de infraestrutura: SSH e quoting nunca vazam para o domínio. */
 export class RemoteBlueGreenDeployer {
@@ -29,21 +63,44 @@ export class RemoteBlueGreenDeployer {
 
   async startScript(input: RemoteProjectDeploymentStart): Promise<RemoteDeploymentHandle> {
     if (!input.deployScript) throw new Error('Deploy standalone do tipo script exige deploy_script')
-    return this.startCommand(input.batchId, input.hostRepoRoot, `${input.deployScript.replace(/^\//, '')} ${quote(input.hostRepoRoot)}`, undefined)
+    // Resolve IGUAL ao caminho do start(): caminho absoluto sob hostRepoRoot,
+    // executado via `bash <absoluto>` — sem depender de '.' estar no PATH do
+    // bash -lc (incidente Painel projeto_id=19: 'deploy.sh' ⇒ command not found).
+    const scriptPath = resolveStandaloneDeployScript(input.deployScript, input.hostRepoRoot)
+    return this.startCommand(
+      input.batchId,
+      input.hostRepoRoot,
+      `${scriptPath} ${quote(input.hostRepoRoot)}`,
+      undefined,
+      { skipCd: true },
+    )
   }
 
   async startContainerRebuild(input: RemoteProjectDeploymentStart): Promise<RemoteDeploymentHandle> {
     return this.startCommand(input.batchId, input.hostRepoRoot, 'docker compose up -d --build', undefined)
   }
 
-  private async startCommand(batchId: string, hostRepoRoot: string, command: string, expectedCommit?: string): Promise<RemoteDeploymentHandle> {
+  private async startCommand(
+    batchId: string,
+    hostRepoRoot: string,
+    command: string,
+    expectedCommit?: string,
+    options?: { skipCd?: boolean },
+  ): Promise<RemoteDeploymentHandle> {
     const safeBatch = batchId.replace(/[^a-zA-Z0-9_-]/g, '_')
     const statusPath = `/tmp/biblioteca-global-${safeBatch}.status`
     const logPath = `/tmp/biblioteca-global-${safeBatch}.log`
-    const script = `${hostRepoRoot.replace(/\/$/, '')}/${command.split(' ')[0]}`
+    // Com expectedCommit (start blue-green): caminho já montado em start().
+    // Sem ele e com script resolvido absoluto (standalone via startScript):
+    // invoca diretamente `bash <absoluto>` — sem cd nem bash -lc.
+    const resolvedAbsolute = !expectedCommit && /^\//.test(command.split(' ')[0] ?? '') ? command.split(' ')[0] : null
     const run = expectedCommit
-      ? `MOTOR_DEPLOY_STATUS_FILE=${quote(statusPath)} MOTOR_DEPLOY_LOG_FILE=${quote(logPath)} EXPECTED_DEPLOY_COMMIT=${quote(expectedCommit)} bash ${quote(script)} ${command.slice(command.indexOf(' ') + 1)}`
-      : `cd ${quote(hostRepoRoot)} && MOTOR_DEPLOY_STATUS_FILE=${quote(statusPath)} MOTOR_DEPLOY_LOG_FILE=${quote(logPath)} bash -lc ${quote(command)}`
+      ? `MOTOR_DEPLOY_STATUS_FILE=${quote(statusPath)} MOTOR_DEPLOY_LOG_FILE=${quote(logPath)} EXPECTED_DEPLOY_COMMIT=${quote(expectedCommit)} bash ${quote(`${hostRepoRoot.replace(/\/$/, '')}/${command.split(' ')[0]}`)} ${command.slice(command.indexOf(' ') + 1)}`
+      : resolvedAbsolute
+        ? `MOTOR_DEPLOY_STATUS_FILE=${quote(statusPath)} MOTOR_DEPLOY_LOG_FILE=${quote(logPath)} bash ${quote(resolvedAbsolute)} ${command.slice(resolvedAbsolute.length + 1).trim()}`
+        : options?.skipCd
+          ? `MOTOR_DEPLOY_STATUS_FILE=${quote(statusPath)} MOTOR_DEPLOY_LOG_FILE=${quote(logPath)} bash -lc ${quote(command)}`
+          : `cd ${quote(hostRepoRoot)} && MOTOR_DEPLOY_STATUS_FILE=${quote(statusPath)} MOTOR_DEPLOY_LOG_FILE=${quote(logPath)} bash -lc ${quote(command)}`
     const wrapped = `(${run}; code=$?; if [ $code -eq 0 ]; then status=success; else status=failed:$code; fi; printf '%s' "$status" > ${quote(statusPath)}; exit $code)`
     const { stdout } = await this.ssh(`nohup bash -lc ${quote(wrapped)} > ${quote(logPath)} 2>&1 < /dev/null & echo $!`)
     const pid = stdout.trim()
