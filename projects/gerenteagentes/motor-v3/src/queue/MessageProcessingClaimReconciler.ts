@@ -2,6 +2,8 @@ import type { Pool, RowDataPacket } from 'mysql2/promise'
 
 interface ExpiredClaimRow extends RowDataPacket {
   message_id: string
+  task_id: string | null
+  message_type: string | null
   outbox_message_id: string | null
 }
 
@@ -36,7 +38,7 @@ export class MessageProcessingClaimReconciler {
     this.running = true
     try {
       const [rows] = await this.pool.query<ExpiredClaimRow[]>(
-        `SELECT state.message_id, outbox.message_id AS outbox_message_id
+        `SELECT state.message_id, state.task_id, state.message_type, outbox.message_id AS outbox_message_id
            FROM motor_message_processing_state state
            LEFT JOIN motor_outbox outbox ON outbox.message_id COLLATE utf8mb4_unicode_ci = state.message_id
           WHERE state.status = 'processing'
@@ -75,7 +77,35 @@ export class MessageProcessingClaimReconciler {
           console.warn(JSON.stringify({ event: 'message_processing_claim_requeued', message_id: row.message_id }))
         } else {
           result.withoutOutbox++
-          console.warn(JSON.stringify({ event: 'message_processing_claim_expired_without_outbox', message_id: row.message_id }))
+          const taskId = row.task_id?.trim()
+          const messageType = row.message_type?.trim()
+          if (taskId && messageType) {
+            const payload = JSON.stringify({
+              recoveredFromExpiredClaim: true,
+              originalMessageId: row.message_id,
+              taskId,
+            })
+            await this.pool.query(
+              `INSERT INTO motor_outbox
+                 (message_id, type, destination_queue, task_id, execution_id, payload_json, timestamp, correlation_id, causation_id, status, attempt)
+               VALUES (?, ?, 'motor.commands', ?, ?, ?, NOW(), ?, ?, 'pending', 0)
+               ON DUPLICATE KEY UPDATE message_id = message_id`,
+              [row.message_id, messageType, taskId, row.message_id, payload, row.message_id, row.message_id],
+            )
+            console.warn(JSON.stringify({
+              event: 'message_processing_claim_expired_without_outbox',
+              message_id: row.message_id,
+              task_id: taskId,
+              message_type: messageType,
+              republished: true,
+            }))
+          } else {
+            console.warn(JSON.stringify({
+              event: 'message_processing_claim_expired_without_outbox',
+              message_id: row.message_id,
+              republished: false,
+            }))
+          }
         }
       }
       return result
