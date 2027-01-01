@@ -68,12 +68,15 @@ interface TaskContextRow extends RowDataPacket {
  *   (marcador `{solucoes_conhecidas}`, ou apêndice quando o template não o
  *   traz); catálogo indisponível é tratado como "nenhuma solução conhecida";
  * - STATUS=RESOLVIDO com desbloqueio efetivo (`unblocked=true`, guarda de
- *   `resolved_at` já existente) → persiste via `registerResolution` (upsert por
- *   assinatura, com agente/modelo da execução), grava `recordApplication`
- *   vinculando solution_id → task/subtask (`used_existing` quando
- *   SOLUCAO_UTILIZADA_ID aponta para linha existente) e emite `tarefa_eventos`
- *   `monitor_solution_recorded`. Registro é best-effort: falha jamais impede ou
- *   atrasa o desbloqueio (mesma política do `safeRecord`).
+ *   `resolved_at` já existente) → decide PRIMEIRO se há reuso: quando
+ *   SOLUCAO_UTILIZADA_ID aponta para linha existente no catálogo, a aplicação é
+ *   vinculada a ela (`used_existing=1`) sem registrar nada novo; senão,
+ *   persiste via `registerResolution` (upsert por assinatura, com
+ *   agente/modelo da execução). Em seguida grava `recordApplication` (com a
+ *   trilha de dedupe por bloqueio) — mais o incremento idempotente de reuso
+ *   (`recordReapplicationCount`) apenas no caminho de reuso — e emite
+ *   `tarefa_eventos` `monitor_solution_recorded`. Registro é best-effort:
+ *   falha jamais impede ou atrasa o desbloqueio (mesma política do `safeRecord`).
  */
 export class MonitorResolutionConsumer {
   private readonly inFlight = new Set<number>()
@@ -504,31 +507,34 @@ export class MonitorResolutionConsumer {
   ): Promise<void> {
     try {
       const erro = verdict.errorSummary || verdict.cause || blocker.block_reason
-      const registered = await this.solutions.registerResolution({
-        erro,
-        solucao: verdict.solutionSummary || verdict.correction || verdict.cause,
-        causa: verdict.cause || null,
-        correcao: verdict.correction || null,
-        agente: resolution.agentId,
-        modelo: resolution.model,
-        category: blocker.block_reason,
-        task_id: taskId,
-        subtask_id: blocker.subtarefa_id,
-        block_reason: blocker.block_reason,
-        block_event_id: blocker.id,
-      })
-      let solutionId = registered?.solution_id ?? null
+      // Decisão ANTES de registrar (subtarefa corretiva pós-deploy de
+      // monitor-solucoes-contagem-reuso-1): quando SOLUCAO_UTILIZADA_ID aponta
+      // para uma linha existente no catálogo, essa É a solução usada —
+      // revalidado aqui contra o banco. Nesse caminho NÃO se chama
+      // registerResolution: um upsert por assinatura criaria linha espúria ou
+      // incrementaria outra classe quando a assinatura difere da reaplicada,
+      // e causaria dupla contagem (+2 para um único bloqueio) quando coincide.
+      let registered: Awaited<ReturnType<MonitorSolutionCatalog['registerResolution']>> = null
+      let solutionId: number | null = null
       let usedExisting = false
-      // SOLUCAO_UTILIZADA_ID apontando para linha existente: a solução usada foi
-      // a já catalogada — o vínculo vai para ela e used_existing=1.
       if (verdict.usedSolutionId != null && await this.solutionExists(verdict.usedSolutionId)) {
-        // Subtarefa 2 da tarefa monitor-solucoes-contagem-reuso-1: reuso de linha já catalogada.
-        // O vínculo vai para a linha REAPLICADA com trilha do bloqueio que o motivou — o incremento de
-        // resolved_count dela é idempotente por block_event_id (recordReapplicationCount abaixo) e NUNCA
-        // passa pelo registerResolution, então não há dupla contagem do mesmo bloqueio: a assinatura nova
-        // registrada pela resolução continua cobrindo apenas a descoberta da classe.
         solutionId = verdict.usedSolutionId
         usedExisting = true
+      } else {
+        registered = await this.solutions.registerResolution({
+          erro,
+          solucao: verdict.solutionSummary || verdict.correction || verdict.cause,
+          causa: verdict.cause || null,
+          correcao: verdict.correction || null,
+          agente: resolution.agentId,
+          modelo: resolution.model,
+          category: blocker.block_reason,
+          task_id: taskId,
+          subtask_id: blocker.subtarefa_id,
+          block_reason: blocker.block_reason,
+          block_event_id: blocker.id,
+        })
+        solutionId = registered?.solution_id ?? null
       }
       if (solutionId == null || !Number.isInteger(solutionId) || solutionId <= 0) return
       const appliedBlockEventId = parseNullableNumericId(blocker.id) ?? undefined
@@ -544,7 +550,7 @@ export class MonitorResolutionConsumer {
         note: `bloqueio=${blocker.block_reason} blockId=${blocker.id}${verdict.usedSolutionId != null ? ` solucao_utilizada_id=${verdict.usedSolutionId}` : ''}`,
       })
       if (!applied) return
-      // Subtarefa 2 da tarefa monitor-solucoes-contagem-reuso-1: no caminho de REUSO a linha reaplicada é quem ganha o incremento — não uma nova linha nem a assinatura da resolução atual. Idempotência garantida dentro do catálogo pela checagem (solution_id, applied_block_event_id); best-effort como todo o registro.
+      // Subtarefa 2 da tarefa monitor-solucoes-contagem-reuso-1 + decisão antecipada desta subtarefa corretiva: no caminho de REUSO (registerResolution pulado acima) a linha reaplicada é quem ganha o incremento — não uma nova linha nem a assinatura da resolução atual. Idempotência garantida dentro do catálogo pela checagem (solution_id, applied_block_event_id); best-effort como todo o registro.
       if (usedExisting && typeof this.solutions.recordReapplicationCount === 'function') {
         try {
           await this.solutions.recordReapplicationCount({ solution_id: solutionId, block_event_id: blocker.id })
