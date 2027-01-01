@@ -74,6 +74,7 @@ import { TaskAdjustmentConsumer, TASK_ADJUSTMENT_REQUESTED } from './adjustment/
 import { ProjectGenerationWorker, GenerationClaimReconciler, GenerationTelegramNotifier } from './generation/index.js'
 import { FeatureSyncReconciler } from './features/feature-sync-reconciler.js'
 import { PostDeployYieldReconciler } from './monitor/PostDeployYieldReconciler.js'
+import { PostDeploySessionWatchdog } from './monitor/PostDeploySessionWatchdog.js'
 import { createReconcilerSyncConflictHook } from './features/feature-sync-reconciler-hook.js'
 import { createFeatureFixExhaustedHook } from './features/feature-fix-exhausted.js'
 import { AmbienteTesteReconciler } from './features/ambiente-teste-reconciler.js'
@@ -162,6 +163,7 @@ let deployOrphanBatchReconcilerTimer: NodeJS.Timeout | null = null
 let postDeployResumeTimer: NodeJS.Timeout | null = null
 // task-p2-1385 subtarefa 4: reconciliador do yield pós-deploy por reativação do pipeline.
 let postDeployYieldReconciler: PostDeployYieldReconciler | null = null
+let postDeploySessionWatchdog: PostDeploySessionWatchdog | null = null
 // Ciclo endurecido do reconciliador de batches órfãos (incidente 19/11):
 // try/catch independentes por fase + contagem de falhas consecutivas +
 // alerta Telegram. Instância única de processo (sobrevive a trocas de
@@ -447,12 +449,20 @@ async function start() {
     // provider reservado × modelo efetivo da sessão de análise (fail-open,
     // precedente do canal: `provider_config_unresolved` em console.warn JSON).
     const analystProviderMismatchAlert = createAnalystProviderModelMismatchAlert(pool)
+    // Tarefa 1389 (classe "normalizado por uma porta, cru pela porta irmã"): o
+    // id canônico de tarefa é o NUMÉRICO (`String(tarefa.id)`). Quem consome o
+    // resolver de status deve normalizar ANTES de chamar — nunca derivar do id
+    // sintético `task-<id>` que a UI monta quando external_id é NULL. O resolver
+    // casa `external_id = ? OR CAST(id AS CHAR) = ?`, então o id numérico resolve
+    // para toda tarefa (com ou sem external_id real). Sem stripping de prefixo:
+    // external_ids reais começam com `task-` (ex.: task-p2-1403).
     const resolveTaskNumericId = async (taskId: string): Promise<number | null> => {
       const [rows] = await pool.query<any[]>('SELECT id FROM tarefas WHERE external_id = ? LIMIT 1', [taskId])
       if (rows[0]?.id) return Number(rows[0].id)
       const numericId = Number(taskId.match(/(\d+)$/)?.[1])
       return Number.isInteger(numericId) ? numericId : null
     }
+
     const auditAnalyst = async (operation: () => Promise<void>): Promise<void> => {
       try { await operation() } catch (error) {
         console.warn('[Motor v3] Falha ao persistir auditoria da sessão do analista:', error instanceof Error ? error.message : String(error))
@@ -1532,6 +1542,10 @@ async function start() {
       })
       postDeployYieldReconciler.start()
     }
+    if (postDeployVerifier && !postDeploySessionWatchdog) {
+      postDeploySessionWatchdog = new PostDeploySessionWatchdog(pool, postDeployVerifier)
+      postDeploySessionWatchdog.start()
+    }
     // task-p2-1168 (GF9): reconciliador da varredura base→feat (D12). A passada
     // única no boot roda antes do ciclo de órfãos de deploy para cobrir o crash
     // da instância anterior entre deploy confirmado e varredura completa; o
@@ -1981,8 +1995,19 @@ async function start() {
             [tarefa.id]
           ) as any[]
 
-          const execution = scheduler?.getActiveExecutions().find(e => e.taskId === taskId)
-          const status = await statusResolver.resolve(taskId)
+          // Irmão 2a — execuções ativas guardam o taskId com que foram criadas, e esse
+          // formato varia por origem da mensagem de fila. Comparar contra as representações
+          // canônicas da MESMA linha já localizada acima (external_id real E id numérico), em vez
+          // do parâmetro cru da URL. Decisão registrada no commit da tarefa 1389.
+          const canonicalRefs = [String(tarefa.id)]
+          if (tarefa.external_id != null && String(tarefa.external_id) !== '' && !canonicalRefs.includes(String(tarefa.external_id))) {
+            canonicalRefs.push(String(tarefa.external_id))
+          }
+          const execution = scheduler?.getActiveExecutions().find(e => canonicalRefs.includes(e.taskId))
+          // Ponto canônico (critério principal): resolver recebe o ID NUMÉRICO da linha, não a string crua.
+          // Com external_id real o SQL do resolver casa CAST(t.id AS CHAR) = ? do mesmo jeito; sem
+          // external_id para de depender do prefixo sintético `task-` que a UI monta.
+          const status = await statusResolver.resolve(String(tarefa.id))
           const [capacityWaitRows] = await pool.query(
             `SELECT capacity_wait_phase AS phase, capacity_wait_reason_code AS reasonCode,
                     capacity_wait_limit_scope AS limitScope, capacity_wait_limit_value AS limitValue,
@@ -2222,14 +2247,8 @@ async function start() {
           res.end(JSON.stringify({ ok: false, error: 'message é obrigatório' }))
           return
         }
-        // Validar status: deployed ou completed
-        const currentStatus = await statusResolver.resolve(taskId)
-        if (currentStatus !== 'deployed' && currentStatus !== 'completed') {
-          res.writeHead(409, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ ok: false, error: `Ajuste permitido apenas para tarefas deployed ou completed (status atual: ${currentStatus})` }))
-          return
-        }
-        // Buscar ID numérico da tarefa
+        // Buscar ID numérico da tarefa ANTES de validar o status — o resolve precisa do id canônico,
+        // não do parâmetro cru (irmão 1; critério "mover lookup para antes do resolve").
         const [taskRows] = await pool.query<any[]>(
           `SELECT t.id FROM tarefas t WHERE t.external_id = ? OR CAST(t.id AS CHAR) = ? LIMIT 1`,
           [taskId, taskId],
@@ -2240,6 +2259,14 @@ async function start() {
           return
         }
         const databaseTaskId = Number(taskRows[0].id)
+
+        // Validar status: deployed ou completed — com o id canônico da linha (não a string crua).
+        const currentStatus = await statusResolver.resolve(String(databaseTaskId))
+        if (currentStatus !== 'deployed' && currentStatus !== 'completed') {
+          res.writeHead(409, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: false, error: `Ajuste permitido apenas para tarefas deployed ou completed (status atual: ${currentStatus})` }))
+          return
+        }
         // Calcular nextGeneration
         const [genRows] = await pool.query<any[]>(
           `SELECT COALESCE(MAX(generation), 0) AS max_generation FROM subtarefas WHERE tarefa_id = ?`,
@@ -2260,10 +2287,14 @@ async function start() {
           res.end(JSON.stringify({ ok: false, error: 'Queue não inicializada' }))
           return
         }
+        // Irmão 1 (parte b): o consumidor casa `external_id = ? OR CAST(id AS CHAR) = ?`, então
+        // despachar com o id canônico da linha evita que um parâmetro sintético `task-<id>` caia em
+        // task_not_found_or_invalid no TaskAdjustmentConsumer.
+        const canonicalTaskRef = String(databaseTaskId)
         const adjustmentMessage = createQueueMessage({
           type: TASK_ADJUSTMENT_REQUESTED,
-          taskId,
-          executionId: `exec-adjustment-${taskId}-gen${nextGeneration}-${Date.now()}`,
+          taskId: canonicalTaskRef,
+          executionId: `exec-adjustment-${canonicalTaskRef}-gen${nextGeneration}-${Date.now()}`,
           payload: { message, generation: nextGeneration },
         })
         await outboxPublisher.enqueue(adjustmentMessage)
@@ -2355,7 +2386,12 @@ async function start() {
           return
         }
 
-        const activeExecution = scheduler?.getActiveExecutions().find((execution) => execution.taskId === taskId)
+        // Irmão 2b — mesma normalização do ponto de cima: comparar contra as representações canônicas da linha já localizada. Decisão registrada no commit da tarefa 1389.
+        const canonicalRefsDelete = [String(task.id)]
+        if (task.external_id != null && String(task.external_id) !== '' && !canonicalRefsDelete.includes(String(task.external_id))) {
+          canonicalRefsDelete.push(String(task.external_id))
+        }
+        const activeExecution = scheduler?.getActiveExecutions().find((execution) => canonicalRefsDelete.includes(execution.taskId))
         if (activeExecution || task.analysis_started_at) {
           res.writeHead(400, { 'Content-Type': 'application/json' })
           res.end(JSON.stringify({ ok: false, error: `Tarefa ${taskId} ainda está em execução; cancele antes de excluir` }))
@@ -2521,6 +2557,7 @@ async function stopDurableServices(): Promise<void> {
   projectGenerationWorker?.stop()
   generationClaimReconciler?.stop()
   postDeployYieldReconciler?.stop() // task-p2-1385 subtarefa 4
+  postDeploySessionWatchdog?.stop() // task-p2-1385 subtarefa 2
   featureSyncReconciler?.stop()
   ambienteTesteReconciler?.stop()
   reviewOutcomeReconciler?.stop()

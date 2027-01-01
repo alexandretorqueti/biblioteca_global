@@ -90,6 +90,14 @@ export interface PostDeploySessionProbeResult {
    * progresso. Presente somente em sondagens com describe bem-sucedido.
    */
   progressedSinceLastProbe?: boolean
+  /**
+   * task-p2-1385 subtarefa 2 (portado do commit órfão ad13f97c): fingerprint da atividade
+   * reportada pelo describe (`activity.fingerprint`) — evidência CRUA de progresso usada pelo
+   * PostDeploySessionWatchdog para distinguir "sessão viva E mudando" de "viva mas congelada"
+   * entre ciclos. `null` quando o Gateway não trouxe fingerprint comparável ou não há run ativo;
+   * presente apenas em sondagens com describe bem-sucedido e status='alive'.
+   */
+  activityFingerprint?: string | null
 }
 
 export interface CreatePostDeploySessionProbeOptions {
@@ -236,7 +244,11 @@ export function createPostDeploySessionProbe(options: CreatePostDeploySessionPro
     const progressed = runSignalNow && (!state.hasBaseline || progressSignal !== state.lastProgressSignal)
     state.hasBaseline = true
     state.lastProgressSignal = progressSignal
-    const progressFields = { progressSignal, progressedSinceLastProbe: progressed }
+    // task-p2-1385 subtarefa 2: fingerprint cru do describe exposto para o watchdog de estagnação
+    // (o watchdog compara este valor entre ciclos; a sonda segue stateless por chamada).
+    const rawFingerprint = status.activity && typeof status.activity.fingerprint === 'string' ? status.activity.fingerprint.trim() : ''
+    const activityFingerprint = runSignalNow && rawFingerprint.length > 0 ? rawFingerprint : null
+    const progressFields = { progressSignal, progressedSinceLastProbe: progressed, activityFingerprint }
 
     // 1) Run em andamento / lane ocupada ⇒ ALIVE tem precedência absoluta sobre done/dead: nunca liberar a lane por cima de sessão viva (R1 explícito — linha congelada + sessão running = dono morto mas trabalho vivo; renovar/adotar lease). O sinal positivo vence até um `isComplete` obsoleto no mesmo payload.
     if (runSignalNow) {
