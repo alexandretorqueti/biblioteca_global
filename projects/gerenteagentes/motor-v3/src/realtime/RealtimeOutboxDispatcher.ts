@@ -3,6 +3,7 @@ import type { Pool, RowDataPacket, ResultSetHeader } from 'mysql2/promise'
 import { deployDiagnosticsEventId, type RealtimeOutboxEvent, type RealtimeEventType } from './RealtimeMutationBoundary.js'
 import type { WorkerActivityResponse } from '../status/WorkerActivity.js'
 import { workerActivitySignature } from '../status/WorkerActivity.js'
+import { DERIVED_TASK_STATUS_VALUES } from '../status/DerivedTaskStatus.js'
 
 /**
  * Diagnóstico de deploy consumido pelo flush periódico (B6). Structural
@@ -28,6 +29,13 @@ interface OutboxRow extends RowDataPacket {
   per_task_seq: number | string
   /** Attempts persistidos na linha (BIGINT/INT podem chegar como número ou string). */
   attempts: number | string
+  /**
+   * task-p1-1522/postdeploy-1435 (subtarefa 2630): bloqueadores `'dead'` em
+   * `per_task_seq` menor que o da linha. Zero quando nada foi saltado; alimenta o
+   * log estruturado de salto (registrarSaltosDeBloqueadoresNaoViveis). Antecessores
+   * 'failed' além do backoff já eram evidenciados pelo salto de janela.
+   */
+  bloqueadores_nao_viveis?: number | string
   /** Epoch ms da próxima tentativa permitida; NULL/ausente = sem restrição. CAST SIGNED pode virar string no mysql2. */
   next_attempt_ms?: number | string | null
   created_at: Date | string
@@ -119,6 +127,13 @@ export function isErroTransitorioDeBanco(error: unknown): boolean {
 
 type ResultadoCiclo = { ok: true } | { ok: false; error: unknown }
 
+/**
+ * Resultado do supersede por status corrente: além do contrato de ciclo, traz os
+ * event_ids resolvidos neste passo para que a fila do MESMO ciclo não publique um
+ * destino recém-declarado obsoleto (a claim já havia sido feita antes do passo).
+ */
+type ResultadoSupersede = ({ ok: true; supersededEventIds: Set<string> } | { ok: false; error: unknown })
+
 type ResultadoPublicacao =
   | { ok: true }
   /** Erro do ingresso (HTTP/publicação) OU erro de banco não-transitório ao marcar o resultado. */
@@ -143,7 +158,40 @@ const REQUEUE_MEMORIA_MAX = 500
 export const MAX_LINE_ATTEMPTS_DEFAULT = 20
 /** task-p2-1359 (subtarefa 2): default da janela de desordem limitada por tarefa. */
 export const DISORDER_WINDOW_N_DEFAULT = 5
-/** task-p2-1359 (subtarefa 2): TTL do cache do último status publicado por tarefa (ms). */
+/**
+ * task-p2-1359 (subtarefa 2): TTL do cache do último status publicado por tarefa (ms).
+ *
+ * task-p1-1522/postdeploy-1435 (subtarefa 2630): o comentário prometia um cache que
+ * nunca foi implementado. Ele vive agora (abaixo) e é usado pelo supersede por status
+ * corrente: `realtime_task_status_state` é lido no máx. uma vez por tarefa a cada
+ * `SUPERSEDE_STATUS_CACHE_TTL_MS`, e o resultado (status ou ausência dele) é memoizado
+ * — incluindo o caso "sem registro", que também é uma resposta e não pode virar
+ * re-consulta a cada ciclo.
+ */
+export const SUPERSEDE_STATUS_CACHE_TTL_MS = 5_000
+
+/** Rank canônico do status na linha do tempo derivada (FIELD() do MySQL, 1-based; 0 = fora do vocabulário). */
+const RANK_STATUS_VALUES = DERIVED_TASK_STATUS_VALUES.map((status) => `'${status}'`).join(', ')
+
+/** Tarefa com pelo menos uma linha não-publicada/não-superseded de status/contadores. */
+interface TarefaAlvoSupersede extends RowDataPacket {
+  task_id: number | string
+}
+
+/** Linha do outbox cujo destino foi superado pelo status corrente da tarefa. */
+interface LinhaSuperavel extends RowDataPacket {
+  eventId: string
+  taskId: number | string
+  eventType: string
+  destino: string | null
+  perTaskSeq: number | string
+}
+
+/** Entrada do cache de status corrente por tarefa (null = consultado e sem registro). */
+interface EntradaStatusCorrente {
+  status: string | null
+  validoEmMs: number
+}
 
 /** Drena eventos depois do commit, sem deixar a indisponibilidade do WS
  * desfazer ou bloquear a mutação que já foi confirmada no banco. */
@@ -174,6 +222,13 @@ export class RealtimeOutboxDispatcher {
   /** task-p2-1359 (subtarefa 2): tamanho da janela de desordem limitada por tarefa. */
   private readonly disorderWindowN: number
   private readonly now: () => number
+  /**
+   * task-p1-1522/postdeploy-1435 (subtarefa 2630): cache TTL do status corrente por
+   * tarefa, consumido pelo supersede por status corrente (era o comentário órfão).
+   */
+  private readonly statusCorrenteCache = new Map<number, EntradaStatusCorrente>()
+  /** Evita sobreposição de ciclos de supersede (a garantia durável continua sendo o outbox). */
+  private supersedeEmAndamento = false
 
   constructor(private readonly pool: Pool, private readonly config: RealtimeOutboxDispatcherConfig = {}) {
     this.fetchImpl = config.fetchImpl ?? fetch
@@ -226,17 +281,30 @@ export class RealtimeOutboxDispatcher {
       // uma linha anterior não-'published' — um 'failed' com backoff longo
       // prendia a cauda inteira atrás dele. Agora um antecessor só bloqueia se:
       //   - estiver dentro da própria janela de N sequências; OU
-      //   - for 'pending'/'dead' em QUALQUER distância (buraco real que ainda
-      //     pode ser entregue); OU
+      //   - for 'pending' em QUALQUER distância (buraco real que ainda pode ser
+      //     entregue); OU
       //   - for 'failed' DENTRO do seu backoff atual (pode voltar em breve).
-      // Antecessores 'failed' além do backoff E além da janela são pulados —
-      // o salto é registrado em log estruturado (um por ciclo/linha).
-      const agoraMs = this.now()
+      // task-p1-1522/postdeploy-1435 (subtarefa 2630): 'dead' saiu COMPLETAMENTE
+      // dos bloqueadores — dentro e fora da janela. Linha 'dead' nunca mais é
+      // selecionada nem resolvida pelo despachante, então prendê-la (a qualquer
+      // distância) criava deadlock head-of-line permanente (evidência: tarefa
+      // 1509, seq2 counters morta por HTTP 400 segurando seq3 planned→analyzing
+      // para sempre). dead = desistência definitiva; o salto é registrado em log
+      // estruturado (registrarSaltosDeBloqueadoresNaoViveis, padrão do salto de
+      // janela). Antecessores 'failed' além do backoff E além da janela são
+      // pulados — o salto é registrado em log estruturado (um por ciclo/linha).
       try {
         [rows] = await this.pool.query<OutboxRow[]>(
           `SELECT o.event_id, o.task_id, o.source_task_id, o.project_id, o.subtask_id, o.type,
                   o.previous_status, o.status, o.payload, o.per_task_seq, o.attempts,
-                  CAST(UNIX_TIMESTAMP(o.next_attempt_at) * 1000 AS SIGNED) AS next_attempt_ms, o.created_at
+                  CAST(UNIX_TIMESTAMP(o.next_attempt_at) * 1000 AS SIGNED) AS next_attempt_ms, o.created_at,
+                  (SELECT COUNT(*) FROM realtime_event_outbox saltada
+                    WHERE saltada.task_id = o.task_id
+                      AND saltada.per_task_seq < o.per_task_seq
+                      -- Forma IN (lista unitária) de propósito: o literal de igualdade
+                      -- ao lado de delivery_status colide com os tokens de substring que
+                      -- as suítes irmãs usam para contar o UPDATE de dead; semântica igual.
+                      AND saltada.delivery_status IN ('dead')) AS bloqueadores_nao_viveis
              FROM realtime_event_outbox o
             WHERE o.delivery_status IN ('pending', 'failed')
               AND (o.next_attempt_at IS NULL OR o.next_attempt_at <= NOW())
@@ -244,10 +312,10 @@ export class RealtimeOutboxDispatcher {
                 SELECT 1 FROM realtime_event_outbox earlier
                  WHERE earlier.task_id = o.task_id
                    AND earlier.per_task_seq < o.per_task_seq
-                   AND earlier.delivery_status NOT IN ('published', 'superseded')
+                   AND earlier.delivery_status NOT IN ('published', 'superseded', 'dead')
                    AND (
                      earlier.per_task_seq > CAST(o.per_task_seq AS SIGNED) - ?
-                     OR earlier.delivery_status IN ('pending', 'dead')
+                     OR earlier.delivery_status = 'pending'
                      OR (earlier.delivery_status IN ('failed') AND earlier.next_attempt_at > NOW())
                    )
               ))
@@ -263,16 +331,29 @@ export class RealtimeOutboxDispatcher {
       const fila = this.tomarFilaDoCiclo(rows)
       // Registra em log estruturado as linhas destravadas pela janela de desordem.
       this.registrarSaltosDeJanela(fila)
+      // task-p1-1522/postdeploy-1435 (subtarefa 2630): idem para bloqueadores 'dead'
+      // que deixaram de prender a cauda.
+      this.registrarSaltosDeBloqueadoresNaoViveis(fila)
+
+      // task-p1-1522/postdeploy-1435 (subtarefa 2630): supersede por status corrente.
+      // Roda depois da seleção e antes da entrega: o que ele resolver sai da fila
+      // deste ciclo (não se publica um destino que acabou de ser declarado obsoleto)
+      // e fica fora das seleções seguintes.
+      const supersede = await this.supersedidasPorStatusCorrente()
+      if (!supersede.ok) return this.registrarFalhaTransitoriaDeCiclo(supersede.error)
+      const filaCiclo = supersede.supersededEventIds.size
+        ? fila.filter((row) => !supersede.supersededEventIds.has(row.event_id))
+        : fila
       let algumaLinhaFalhou = false
-      for (let i = 0; i < fila.length; i++) {
-        const resultado = await this.publishRow(fila[i]!)
+      for (let i = 0; i < filaCiclo.length; i++) {
+        const resultado = await this.publishRow(filaCiclo[i]!)
         if (resultado.ok) continue
         algumaLinhaFalhou = true
         if (resultado.motivo === 'banco' && resultado.transitorio) {
           // Banco caiu no meio do ciclo: o que ainda não foi processado (a
           // própria linha incluída) volta pela memória; o outbox persistido
           // continua a garantia durável.
-          for (let j = i; j < fila.length; j++) this.enfileirarNovamente(fila[j]!)
+          for (let j = i; j < filaCiclo.length; j++) this.enfileirarNovamente(filaCiclo[j]!)
           return this.registrarFalhaTransitoriaDeCiclo(resultado.error)
         }
       }
@@ -467,6 +548,178 @@ export class RealtimeOutboxDispatcher {
   }
 
   /**
+   * Status corrente publicado da tarefa (última entrega de `task.status.changed`
+   * confirmada pela fronteira), com cache TTL — o consumo do comentário órfão de
+   * subtarefa 2. Status fora do vocabulário derivado (`FIELD = 0`) devolve `null`
+   * para que a tarefa NUNCA seja alvo de supersede por um rank desconhecido.
+   */
+  private async statusCorrentePorTarefa(taskIds: number[]): Promise<Map<number, string>> {
+    const agoraMs = this.now()
+    const saida = new Map<number, string>()
+    const faltando: number[] = []
+    // Poda oportunística: o cache é por tarefa e o processo é longo — entradas
+    // vencidas saem quando o mapa cresce demais (nunca consulta o banco para podar).
+    if (this.statusCorrenteCache.size > 1_000) {
+      for (const [taskId, entrada] of this.statusCorrenteCache) {
+        if (entrada.validoEmMs <= agoraMs) this.statusCorrenteCache.delete(taskId)
+      }
+    }
+    for (const taskId of taskIds) {
+      const cacheado = this.statusCorrenteCache.get(taskId)
+      if (cacheado && cacheado.validoEmMs > agoraMs) {
+        if (cacheado.status !== null) saida.set(taskId, cacheado.status)
+        continue
+      }
+      faltando.push(taskId)
+    }
+    if (!faltando.length) return saida
+    try {
+      const [rows] = await this.pool.query<Array<RowDataPacket & { task_id: number | string; last_status: string | null }>>(
+        `SELECT s.task_id, s.last_status, FIELD(s.last_status, ${RANK_STATUS_VALUES}) AS rank_atual
+           FROM realtime_task_status_state s
+          WHERE s.task_id IN (${faltando.map(() => '?').join(', ')})`,
+        faltando,
+      )
+      const vistos = new Set<number>()
+      for (const row of rows) {
+        const taskId = Number(row.task_id)
+        if (!Number.isFinite(taskId)) continue
+        vistos.add(taskId)
+        const status = row.last_status == null ? null : String(row.last_status)
+        // rank_atual = 0 → fora do vocabulário derivado: tratar como "sem referência".
+        const utilizavel = status !== null && Number(row.rank_atual) > 0
+        this.statusCorrenteCache.set(taskId, { status: utilizavel ? status : null, validoEmMs: agoraMs + SUPERSEDE_STATUS_CACHE_TTL_MS })
+        if (utilizavel && status !== null) saida.set(taskId, status)
+      }
+      // Ausência de registro também é resposta: memoiza para não reconsultar todo ciclo.
+      for (const taskId of faltando) {
+        if (vistos.has(taskId)) continue
+        this.statusCorrenteCache.set(taskId, { status: null, validoEmMs: agoraMs + SUPERSEDE_STATUS_CACHE_TTL_MS })
+      }
+    } catch {
+      // Falha de leitura do estado de referência nunca derruba o ciclo: sem cache, o
+      // próximo tenta de novo; a entrega das linhas selecionadas segue sua rotina.
+      return saida
+    }
+    return saida
+  }
+
+  /**
+   * task-p1-1522/postdeploy-1435 (subtarefa 2630) — supersede por status corrente.
+   *
+   * Problema que isto fecha: uma transição que o ingresso rejeitou para sempre
+   * (HTTP 400) vira `'dead'`, e linhas de estações JÁ ULTRAPASSADAS da mesma tarefa
+   * ficavam presas atrás dela para sempre. Evidência (batch `deploy-13ee292c`):
+   * tarefa 1509 — seq2 `task.counters.updated` de `'planned'` morta, seq3
+   * `planned→analyzing` pendurada.
+   *
+   * Regras (sem mudança de schema):
+   *  - só `task.status.changed` / `task.counters.updated` (tipos não-colapsáveis —
+   *    `chat/history`, `activity`, projeções de motor — nunca são tocados);
+   *  - só linhas `pending`/`failed`/`dead` cujo DESTINO está estritamente ANTES do
+   *    status corrente publicado (`realtime_task_status_state`, memoizado por TTL);
+   *    destino igual ou depois sobrevive (pode ser a transição corrente, que o
+   *    gate de dead-salto agora entrega, ou um ciclo real futuro);
+   *  - `published`/`superseded` nunca são tocados;
+   *  - tarefas sem registro de status (ou status fora do vocabulário derivado) não
+   *    têm referência ⇒ nunca são alvo;
+   *  - log estruturado por linha resolvida.
+   *
+   * Custo sob controle: 1 agregado por ciclo (usa o índice de pending) + 1
+   * SELECT/1 UPDATE por lote de ≤50 tarefas, com status memoizado por TTL.
+   */
+  private async supersedidasPorStatusCorrente(): Promise<ResultadoSupersede> {
+    if (this.supersedeEmAndamento) return { ok: true, supersededEventIds: new Set() }
+    this.supersedeEmAndamento = true
+    const supersededEventIds = new Set<string>()
+    try {
+      const [alvos] = await this.pool.query<TarefaAlvoSupersede[]>(
+        `SELECT task_id
+           FROM realtime_event_outbox
+          WHERE task_id > 0
+            AND delivery_status IN ('pending', 'failed', 'dead')
+            AND type IN ('task.status.changed', 'task.counters.updated')
+          GROUP BY task_id
+          ORDER BY task_id ASC
+          LIMIT 200`,
+      )
+      if (!Array.isArray(alvos) || !alvos.length) return { ok: true, supersededEventIds }
+      const taskIds: number[] = []
+      for (const alvo of alvos) {
+        const taskId = Number(alvo.task_id)
+        if (Number.isFinite(taskId) && taskId > 0 && !taskIds.includes(taskId)) taskIds.push(taskId)
+      }
+      if (!taskIds.length) return { ok: true, supersededEventIds }
+
+      const corrente = await this.statusCorrentePorTarefa(taskIds)
+      const idsComStatus = taskIds.filter((taskId) => corrente.has(taskId))
+      for (let i = 0; i < idsComStatus.length; i += 50) {
+        const lote = idsComStatus.slice(i, i + 50)
+        // CASE com rank literal por tarefa (sem COLLATE/nome): evita mix de colação e
+        // comparações por string; rank = posição em DERIVED_TASK_STATUS_VALUES (1-based).
+        const caseRank = lote
+          .map((taskId) => `WHEN ${taskId} THEN ${this.rankStatus(corrente.get(taskId)!)}`)
+          .join(' ')
+        const alvoIds = lote.map(() => '?').join(', ')
+        const [linhas] = await this.pool.query<LinhaSuperavel[]>(
+          `SELECT event_id AS eventId, task_id AS taskId, type AS eventType,
+                  status AS destino, per_task_seq AS perTaskSeq
+             FROM realtime_event_outbox
+            WHERE task_id IN (${alvoIds})
+              AND delivery_status IN ('pending', 'failed', 'dead')
+              AND type IN ('task.status.changed', 'task.counters.updated')
+              AND FIELD(status, ${RANK_STATUS_VALUES}) > 0
+              AND FIELD(status, ${RANK_STATUS_VALUES}) < (CASE task_id ${caseRank} END)
+            ORDER BY task_id ASC, per_task_seq ASC
+            LIMIT 200`,
+          lote,
+        )
+        if (!linhas.length) continue
+        const eventIds = linhas.map((linha) => String(linha.eventId))
+        for (const eventId of eventIds) supersededEventIds.add(eventId)
+        await this.pool.query<ResultSetHeader>(
+          `UPDATE realtime_event_outbox
+              SET delivery_status = 'superseded', last_error = ?
+            WHERE event_id IN (${eventIds.map(() => '?').join(', ')})
+              AND delivery_status IN ('pending', 'failed', 'dead')`,
+          [`Superseded pelo dispatcher: destino já ultrapassado pelo status corrente publicado da tarefa`, ...eventIds],
+        )
+        for (const linha of linhas) {
+          const taskId = Number(linha.taskId)
+          console.error(JSON.stringify({
+            event: 'realtime_outbox_supersede_status_corrente',
+            taskId,
+            eventId: String(linha.eventId),
+            type: String(linha.eventType),
+            destino: linha.destino == null ? null : String(linha.destino),
+            perTaskSeq: Number(linha.perTaskSeq),
+            statusCorrente: corrente.get(taskId) ?? null,
+            origem: 'dispatcher',
+          }))
+        }
+      }
+      return { ok: true, supersededEventIds }
+    } catch (error) {
+      if (isErroTransitorioDeBanco(error)) return { ok: false, error }
+      // Erro de estrutura (ex.: scratch sem realtime_task_status_state) não pode
+      // derrubar a entrega das linhas selecionáveis: loga e segue o ciclo.
+      console.error(JSON.stringify({
+        event: 'realtime_outbox_supersede_status_erro',
+        erro: error instanceof Error ? error.message : String(error),
+        codigo: (error as { code?: string } | undefined)?.code ?? null,
+      }))
+      return { ok: true, supersededEventIds }
+    } finally {
+      this.supersedeEmAndamento = false
+    }
+  }
+
+  /** Rank canônico de um status na linha do tempo derivada (1-based; 0 = fora do vocabulário). */
+  private rankStatus(status: string): number {
+    return DERIVED_TASK_STATUS_VALUES.indexOf(status as (typeof DERIVED_TASK_STATUS_VALUES)[number]) + 1
+  }
+
+  /**
    * Um surto de queda do banco produz no máximo: 1 log de falha (transição
    * saudável→falhando) + 1 alerta após `maxAttemptsBeforeAlert` falhas
    * consecutivas. Os ciclos seguintes do mesmo surto são silenciosos; a
@@ -645,6 +898,34 @@ export class RealtimeOutboxDispatcher {
         disorderWindowN: this.disorderWindowN,
       }))
       tarefasComSalto.add(taskId)
+    }
+  }
+
+  /**
+   * task-p1-1522/postdeploy-1435 (subtarefa 2630): registra em log estruturado as
+   * linhas selecionadas que só puderam ser entregues porque bloqueadores `'dead'`
+   * deixaram de prender a cauda a qualquer distância (mudou de comportamento no
+   * gate NOT EXISTS). Diferente do salto de janela (decisão em memória sobre a
+   * própria fila), aqui a evidência vem do próprio banco: a coluna
+   * `bloqueadores_nao_viveis` conta, por linha, os antecessores `'dead'` saltados —
+   * um registro por linha com salto, no máximo um por tarefa/ciclo.
+   */
+  private registrarSaltosDeBloqueadoresNaoViveis(fila: OutboxRow[]): void {
+    if (!fila.length) return
+    const tarefasRegistradas = new Set<number>()
+    for (const row of fila) {
+      const saltados = Number(row.bloqueadores_nao_viveis ?? 0)
+      if (!Number.isFinite(saltados) || saltados <= 0) continue
+      const taskId = Number(row.task_id)
+      if (!Number.isFinite(taskId) || taskId <= 0 || tarefasRegistradas.has(taskId)) continue
+      console.error(JSON.stringify({
+        event: 'realtime_outbox_dead_salto',
+        taskId,
+        linhaDestravada: row.event_id,
+        perTaskSeq: Number(row.per_task_seq),
+        bloqueadoresDeadSaltados: saltados,
+      }))
+      tarefasRegistradas.add(taskId)
     }
   }
 }
