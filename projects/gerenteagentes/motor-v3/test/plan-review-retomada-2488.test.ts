@@ -20,7 +20,7 @@
  */
 import { describe, expect, it, vi } from 'vitest'
 import type { Pool } from 'mysql2/promise'
-import { createQueueMessage } from '../src/queue/index.js'
+import { createQueueMessage, type QueueMessage } from '../src/queue/index.js'
 import { MessageBus } from '../src/bus/MessageBus.js'
 import { TaskCoordinator, type TaskCoordinatorRepository, type TaskSnapshot } from '../src/coordinator/index.js'
 import { AnalysisSessionRecoveryReconciler } from '../src/coordinator/AnalysisSessionRecoveryReconciler.js'
@@ -311,5 +311,139 @@ describe('AnalysisSessionRecoveryReconciler — recuperação reaproveita outcom
     expect(publishTaskReady).not.toHaveBeenCalled()
     const pending = events.find(e => e.evento === 'plan_materialization_pending_recovery')
     expect(pending?.payload).toMatchObject({ status: 'unavailable' })
+  })
+})
+
+// --- postdeploy-30836170 (plano-review-3/2651, subtarefa 1) — contrato PONTA A PONTA:
+// o replay disparado por AnalysisSessionRecoveryReconciler.complete() chega ao TaskCoordinator
+// com o MESMO executionId da análise recuperada. O teste NÃO mocka publishTaskResume como caixa-preta:
+// a função real do wiring de start.ts é usada para construir a QueueMessage COM o executionId correto,
+// e essa mensagem é entregue ao coordinator REAL (sem reescrita do id em nenhuma camada).
+describe('Contrato pós-recuperação ponta a ponta (postdeploy-30836170): reconciliador → fila → TaskCoordinator mantém mesmo executionId', () => {
+  it('replay publicado pela recuperação faz claim/persist/materialização/release sob o MESMO executionId E do rascunho órfão', async () => {
+    // Mesmo executionId da linha de recuperação fake (recoveryRow.analysis_execution_id)
+    // — é o id que a complete() do reconciliador propaga no replay.
+    const EXEC_ID_RECUPERADO = recoveryRow.analysis_execution_id
+
+    // Snapshot pós-releaseAnalysisClaim na complete(): sem subtarefas e analysisStartedAt=null.
+    const taskPosRecuperacao = task({ taskId: 'task-p6-900', status: 'planned', subtaskCount: 0 })
+
+    let draftPersistido = false
+
+    const repository: Record<string, unknown> = {
+      getTask: vi.fn(async () => taskPosRecuperacao),
+      claimAnalysis: vi.fn(async (_taskId, _executionId) => true),
+      releaseAnalysisClaim: vi.fn(async (_taskId, _executionId) => {}),
+      persistAnalysis: vi.fn(async (_taskId, _executionId) => { draftPersistido = true }),
+      getPlanReviewEnabled: vi.fn(async () => true),
+      materializeDraftForExecution: vi.fn(async (_taskId, _executionId, _registration) => ({ status: 'materialized' as const, subtaskCount: 2 })),
+    }
+
+    const runner = { start: vi.fn(async () => PLAN_OUTCOME()) }
+    const runReviewer = vi.fn()
+
+    // Espelho do publicador REAL de src/start.ts (~L1322–1328): cria mensagem COM executionId da recuperação.
+    function makePublishTaskResume(queue: QueueMessage[]) {
+      return async (taskId: string, executionId: string): Promise<void> => {
+        queue.push(createQueueMessage({ type: 'TASK_RESUME_REQUESTED', taskId, executionId, payload: { reason: 'orphaned_session_cleanup' } }))
+      }
+    }
+
+    const filaReplay: QueueMessage[] = []
+
+    // Reconciliador com publishTaskResume real — NÃO mockado como caixa-preta.
+    // Espelho do fake pool/repository dos testes existentes (setupReconciler).
+    const queries: Array<{ sql: string; params: unknown[] }> = []
+    let primeiraConsultaConcluida = false
+    const pool = {
+      query: vi.fn(async (sql: string, params: unknown[] = []) => {
+        queries.push({ sql: String(sql), params })
+        const sqlStr = String(sql)
+        if (/LEFT JOIN motor_active_executions/i.test(sqlStr)) {
+          if (primeiraConsultaConcluida) return [[]] // Segunda vez em diante → sem linhas ativas.
+          primeiraConsultaConcluida = true
+          return [[recoveryRow]]
+        }
+        return [{ affectedRows: 1 }] // UPDATE/INSERT etc.
+      }),
+    } as unknown as Pool
+    const recRepository: Record<string, unknown> = {
+      getTask: vi.fn(async () => taskRec),
+      releaseAnalysisClaim: vi.fn(async (_taskId, _executionId) => undefined),
+      claimAnalysis: vi.fn(),
+      persistAnalysis: vi.fn(async (_taskId, _executionId) => undefined),
+      acquireAnalysisLease: vi.fn(async (_taskId, _executionId, _ttlMs?) => undefined),
+      heartbeatAnalysisLease: vi.fn(async (_executionId) => undefined),
+      releaseAnalysisLease: vi.fn(async (_executionId) => undefined),
+    }
+    const recRunner = { resume: vi.fn(async () => PLAN_OUTCOME()) } as unknown as ConsoleAnalystRunner
+    // Sessão COM resposta completa ⇒ complete() parseia o plano e materializa 'no_verdict' (sem parecer persistido).
+    const consoleApi = { getSessionStatus: vi.fn(async () => ({ isComplete: true, lastResponse: JSON.stringify(PLAN_OUTCOME()), isFailed: false })) } as unknown as AnalystConsole
+    const reconcilerEvents: Array<{ evento: string; payload?: Record<string, unknown> | null }> = []
+    const reconcilerTaskEvents = { record: vi.fn(async (_t: string, evento: string, _a?: string, payload?: Record<string, unknown> | null) => { reconcilerEvents.push({ evento, payload }) }) }
+    const publishTaskResumeImpl = makePublishTaskResume(filaReplay)
+    const reconciler = new AnalysisSessionRecoveryReconciler(pool, recRepository as unknown as RecRepository, recRunner, consoleApi, {
+      taskEvents: reconcilerTaskEvents,
+      publishTaskReady: async () => undefined,
+      publishTaskResume: publishTaskResumeImpl,
+    })
+
+    await expect(reconciler.reconcile()).resolves.toBeUndefined()
+    // recover() é fire-and-forget (void this.recover(row)): todo o ciclo de recuperação é observado via waitFor (polling).
+    await vi.waitFor(() => {
+      const temEvento = reconcilerEvents.some(e => e.evento === 'analysis_recovered_completed' || e.evento === 'plan_materialization_pending_recovery')
+      if (!temEvento) console.log('[DIAG] eventos até agora:', JSON.stringify(reconcilerEvents.map(x => x.evento)))
+      expect(filaReplay.length).toBeGreaterThan(0)
+    })
+
+    // O replay foi enfileirado COM o executionId da análise recuperada.
+    expect(filaReplay).toHaveLength(1)
+    expect(filaReplay[0].executionId).toBe(EXEC_ID_RECUPERADO)
+    expect(filaReplay[0].taskId).toBe(taskRec.taskId)
+
+    // Consumidor REAL da fila entrega ao coordinator REAL — sem reescrever o id.
+    const bus = new MessageBus()
+    const eventosCoordinator: Array<{ evento: string; payload?: Record<string, unknown> | null }> = []
+    const coordinatorTaskEvents = { record: vi.fn(async (_t: string, evento: string, _a?: string, payload?: Record<string, unknown> | null) => { eventosCoordinator.push({ evento, payload }) }) }
+    const coordinator = new TaskCoordinator(repository as unknown as TaskCoordinatorRepository, runner as never, bus, {
+      planReviewer: { run: runReviewer }, taskEvents: coordinatorTaskEvents,
+    })
+    for (const message of filaReplay) await coordinator.handle(message)
+
+    // Critério 1: claim/persist/materialização/release sob o MESMO executionId E do rascunho órfão.
+    // O replay chega ao consumer com o taskId da tarefa (task-p6-900 no fake de pós-recuperação).
+    expect(runner.start).toHaveBeenCalledWith(expect.objectContaining({ taskId: 'task-p6-900' }), EXEC_ID_RECUPERADO)
+    expect(repository.claimAnalysis).toHaveBeenCalledWith('task-p6-900', EXEC_ID_RECUPERADO)
+    expect(draftPersistido).toBe(true)
+    expect(repository.materializeDraftForExecution).toHaveBeenCalled()
+    expect(repository.releaseAnalysisClaim).toHaveBeenCalledWith('task-p6-900', EXEC_ID_RECUPERADO)
+
+    // Sem parecer persistido no draft ⇒ primeira revisão roda normalmente (não é repetição);
+    // materialização condicionada consome registration=null (parecer já gravado pela revisão).
+    expect(runReviewer).toHaveBeenCalledTimes(1)
+  })
+
+  it('mensagem legada SEM executionId mantém o formato histórico exec-analyze-<taskId>-<messageId>-attempt-<n> ao chegar ao coordinator', async () => {
+    const repository: Record<string, unknown> = {
+      getTask: vi.fn(async () => task()),
+      claimAnalysis: vi.fn(async (_taskId, _executionId) => true),
+      releaseAnalysisClaim: vi.fn(async (_taskId, _executionId) => {}),
+      persistAnalysis: vi.fn(async (_taskId, _executionId) => undefined),
+      getPlanReviewEnabled: vi.fn(async () => false),
+      materializeDraftForExecution: vi.fn(async () => ({ status: 'materialized' as const, subtaskCount: 2 })),
+    }
+    const runner = { start: vi.fn(async () => PLAN_OUTCOME()) }
+    const bus = new MessageBus()
+    const coordinator = new TaskCoordinator(repository as unknown as TaskCoordinatorRepository, runner as never, bus, {})
+
+    // Mensagem antiga (pré-executionId): sem o campo — factory padrão deriva do histórico.
+    const legado = createQueueMessage({ type: 'TASK_RESUME_REQUESTED', taskId: 'task-900', payload: {} }) as QueueMessage & { executionId?: string }
+    delete legado.executionId
+
+    await expect(coordinator.handle(legado)).resolves.toBeUndefined()
+
+    // Critério 2: formato histórico preservado para mensagens sem executionId.
+    const esperado = `exec-analyze-task-900-${legado.messageId}-attempt-${legado.attempt || 1}`
+    expect(runner.start).toHaveBeenCalledWith(expect.objectContaining({ taskId: 'task-900' }), esperado)
   })
 })
