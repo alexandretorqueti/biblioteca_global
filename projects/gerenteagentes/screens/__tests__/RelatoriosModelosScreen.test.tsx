@@ -215,8 +215,10 @@ describe("RelatoriosModelosScreen — ordenação clicável", () => {
     expect(requestSpy).toHaveBeenCalledTimes(antes)
 
     // Corrigir o intervalo dispara nova requisição com os novos parâmetros.
-    await mudarData("medias-filtro-de", "2098-06-05")
+    // A data precisa ser <= Data final (hoje): 2098-06-05 continuaria invertida.
+    await mudarData("medias-filtro-de", isoLocal(60))
     await waitFor(() => expect(requestSpy).toHaveBeenCalledTimes(antes + 1))
+    expect(ultimaChamada()[1]).toBe(`/gerenteagentes/relatorios/medias-modelos?de=${isoLocal(60)}&ate=${isoLocal()}`)
     await waitFor(() => expect(screen.queryAllByTestId("medias-erro-periodo")).toHaveLength(0))
   })
 
