@@ -167,6 +167,28 @@ describe('GerenteAgentesService — filtro de status derivado em tarefas-com-sta
     ).rejects.toThrow(/Status inválido: invalido\. Valores aceitos: .*running/);
   });
 
+  // ---- tarefa "Detecção automática de Erro", subtarefa 1 ----
+  // Contrato documentado em CONTRATOS_API.md §12 preservado explicitamente:
+  // 'pending' é vocabulário legítimo de SUBTAREFA/deploy_requests/outbox,
+  // mas NUNCA foi status de TAREFA — a listagem deve continuar respondendo
+  // 400 citando os valores aceitos (a detecção automática de erro origem da
+  // tarefa nasceu exatamente de uma chamada com ?status=pending).
+  it('responde 400 para status=pending mantendo o contrato dos valores canônicos', async () => {
+    const { service } = novoService();
+
+    await expect(
+      service.listarTarefasComStatusCalculado({ id: 640 } as never, { status: 'pending' }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    await expect(
+      service.listarTarefasComStatusCalculado({ id: 640 } as never, { status: 'pending' }),
+    ).rejects.toThrow(/Status inválido: pending\. Valores aceitos: /);
+    // A mensagem cita a lista completa e na ordem canônica de declaração.
+    await expect(
+      service.listarTarefasComStatusCalculado({ id: 640 } as never, { status: 'pending' }),
+    ).rejects.toThrow(new RegExp(`Valores aceitos: ${API_DERIVED_TASK_STATUS_VALUES.join(', ')}`));
+  });
+
   // ---- task-p2-1422 (subtarefa 2): runningHonesty aditivo ----
 
   it('repassa runningHonesty do motor quando presente no item', async () => {
