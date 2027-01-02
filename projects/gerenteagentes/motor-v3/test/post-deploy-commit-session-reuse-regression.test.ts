@@ -1,5 +1,13 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from 'vitest'
+import {
+  buildPostDeployCommitSessionLookupSql,
+  POST_DEPLOY_COMMIT_INTENT_LEASE_GUARD_SQL as POST_DEPLOY_COMMIT_INTENT_LEASE_GUARD_SQL_FOR_TEST,
+  decidePostDeployCommitSessionAction,
+  findPostDeploySessionsByCommit,
+} from '../src/shared/postDeployCommitSessionLookup.js'
+import { probePostDeploySessionStatus } from '../src/shared/postDeploySessionProbe.js'
+import { resolveAgentIdFromSessionKey } from '../src/monitor/PostDeployVerifier.js'
 import { PostDeployVerifier } from '../src/monitor/PostDeployVerifier.js'
 import type { PostDeployPromptResolver } from '../src/monitor/PostDeployPromptResolver.js'
 import type { QueueMessage } from '../src/queue/index.js'
@@ -25,11 +33,24 @@ import type { OperationLogger } from '../src/commands/index.js'
  *    sessões anteriores do MESMO lote (lease vencida) são candidatas quando a key
  *    que seria gerada com o modelo corrente difere da persistida;
  *  - sonda usa o agentId DERIVADO DA PRÓPRIA KEY (R4), igual no caminho cross-batch.
+ *
+ * SUÍTE ADICIONAL da mesma corretiva (subtarefa 3): matriz de decisão PURA e
+ * lookup REAL em pool injetado sob TROCA DE MODELO ENTRE LANÇAMENTOS — digital
+ * exata do incidente deploy-e547d365: duas keys do MESMO expected_commit com
+ * slugs distintos (`qwen3.8-flash-next-q8` × `qwen4-35b-a3b-cpu`). Cobre os 8
+ * cenários (a)-(h) do escopo, incluindo as guardas negativas dead/unknown jamais
+ * messageáveis e a regressão do cenário original mesmo-modelo/cross-batch.
  */
 
 const EXPECTED_COMMIT = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
 const PREV_BATCH_ID = 'batch-prev-commit-1'
 const PREV_SESSION_KEY = `agent:programador-senior:analysis-monitor-${PREV_BATCH_ID}`
+
+// ── Digitais da evidência de produção (incidente deploy-e547d365): o MESMO commit foi verificado por duas sessões concorrentes cujas keys embutiam slugs de modelo DIFERENTES porque a cadeia de capacidade trocou de modelo entre os lançamentos. ──
+const BATCH_INCIDENTE_A = 'deploy-batch-incidente-qwen-flash' // sessão 1…qwen3.8-flash-next-q8-…-bpostdeploy-retry-scan-deploy-e547d365-…-1 (aberta 11:51:10Z→14:07:12Z)
+const BATCH_INCIDENTE_B = 'deploy-batch-incidente-qwen4-cpu'   // segunda sessão …qwen4-35b-a3b-cpu-… criada 12:08:50Z com cada transcript contendo exatamente 1 mensagem user
+const KEY_MODEL_A = `agent:programador-senior:analysis-monitor-qwen3.8-flash-next-q8-task-p2-1463-b${BATCH_INCIDENTE_A}-r1`
+const KEY_MODEL_B = `agent:programador-senior:analysis-monitor-qwen4-35b-a3b-cpu-task-p2-1463-b${BATCH_INCIDENTE_B}-r1`
 
 const VEREDICTO_CONSISTENTE = JSON.stringify({
   verdict: 'consistent',
@@ -479,5 +500,230 @@ describe('task-p2-1463 — regressão do gate de reutilização de sessão por c
     expect(String(call?.sql ?? '')).not.toContain('pv.batch_id <> ?')
     // ...mas mantém a guarda canônica de lease de intenção vencida/nula.
     expect(String(call?.sql ?? '')).toContain('(pv.intent_lease_expires_at IS NULL OR pv.intent_lease_expires_at < NOW())')
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SUÍTE ADICIONAL (corretiva postdeploy-3ad93856 / subtarefa 3): matriz de decisão no cenário TROCA DE MODELO ENTRE LANÇAMENTOS — digital exata da evidência de produção deploy-e547d365 (duas keys do MESMO expected_commit com slugs `qwen3.8-flash-next-q8` × `qwen4-35b-a3b-cpu`). Injeção determinística: pool/probe/now/sleep simulados, SEM Gateway real.
+// ─────────────────────────────────────────────────────────────────────────────
+describe('postdeploy-commit-session-model-switch — troca de modelo entre lançamentos (digital deploy-e547d365)', () => {
+  /** Porta REAL simulada do Gateway: describe keyed por PAR (sessionKey, agentId) — só responde ao dono; qualquer outro par ⇒ 404 canônico. */
+  function consoleParExato(donoSessionKey: string, agenteDono = 'programador-senior', modo: 'alive' | 'done' = 'alive') {
+    return {
+      getSessionStatus: async ({ sessionKey, agentId }: { sessionId?: string; sessionKey: string; agentId: string }) => {
+        if (!(sessionKey === donoSessionKey && agentId === agenteDono)) throw new Error('Console HTTP 404: Session not found')
+        if (modo === 'alive') return { isComplete: false, laneBusy: true }
+        return { isComplete: true, laneBusy: false, lastResponse: VEREDICTO_CONSISTENTE }
+      },
+    }
+  }
+
+  /** Pool injetado que devolve linhas candidatas cruas (formato da consulta SQL real). */
+  function poolComLinhas(linhas: Array<Record<string, unknown>>) {
+    const calls: MockLookupCall[] = []
+    const executor = {
+      query: vi.fn(async (sql: string, params?: unknown[]) => {
+        calls.push({ sql, params })
+        return [linhas]
+      }),
+    }
+    return { executor, calls } as never & { executor: typeof executor; calls: MockLookupCall[] }
+  }
+
+  it('(a) candidate VIVA de OUTRO batch com modelo diferente ⇒ attach_and_wait; a segunda sessão do mesmo commit não é produzida', async () => {
+    // Lançamento corrente usaria qwen4-35b-a3b-cpu; mas o lookup por COMMIT encontra a sessão viva do outro lote gerada com qwen3.8-flash-next-q8 — slug diferente NÃO cega mais o lookup.
+    const { executor } = poolComLinhas([{
+      batch_id: BATCH_INCIDENTE_A,
+      expected_commit: EXPECTED_COMMIT,
+      session_key: KEY_MODEL_A,
+      status: 'running',
+      has_verdict: 0,
+      updated_at: '2027-01-01T11:51:10Z',
+    }])
+    const candidates = await findPostDeploySessionsByCommit({
+      pool: executor,
+      expectedCommit: EXPECTED_COMMIT,
+      excludeBatchId: BATCH_INCIDENTE_B,
+      includeCurrentBatch: true,
+    })
+    expect(candidates).toHaveLength(1)
+    // R4: agente derivado da PRÓPRIA key (slug do modelo não contamina o agentId).
+    expect(candidates[0]?.agentId).toBe('programador-senior')
+
+    const probe = await probePostDeploySessionStatus(consoleParExato(KEY_MODEL_A), {
+      sessionId: '', sessionKey: KEY_MODEL_A, agentId: resolveAgentIdFromSessionKey(KEY_MODEL_A),
+    })
+    expect(probe.status).toBe('alive')
+
+    const decision = decidePostDeployCommitSessionAction({ candidate: candidates[0], probeStatus: probe.status })
+    expect(decision.action).toBe('attach_and_wait')
+    expect(decision.audit.fallbackToCreateNew).toBe(false)
+  })
+
+  it('(b) candidate DONE com modelo diferente ⇒ send_redo_verdict_message', async () => {
+    const { executor } = poolComLinhas([{
+      batch_id: BATCH_INCIDENTE_A,
+      expected_commit: EXPECTED_COMMIT,
+      session_key: KEY_MODEL_A,
+      status: 'consistent',
+      has_verdict: 1,
+      updated_at: '2027-01-01T14:07:12Z',
+    }])
+    const candidates = await findPostDeploySessionsByCommit({
+      pool: executor, expectedCommit: EXPECTED_COMMIT, excludeBatchId: BATCH_INCIDENTE_B, includeCurrentBatch: true,
+    })
+    // Sonda contra a porta real simulada (par exato key+agentId derivado da key).
+    const probe = await probePostDeploySessionStatus(consoleParExato(KEY_MODEL_A, 'programador-senior', 'done'), {
+      sessionId: '', sessionKey: KEY_MODEL_A, agentId: resolveAgentIdFromSessionKey(KEY_MODEL_A),
+    })
+    expect(probe.status).toBe('done')
+
+    const decision = decidePostDeployCommitSessionAction({ candidate: candidates[0], probeStatus: probe.status })
+    expect(decision.action).toBe('send_redo_verdict_message')
+    expect(decision.audit.fallbackToCreateNew).toBe(false)
+  })
+
+  it('(c) candidate DONE + status anterior inconclusive ⇒ send_retry_analysis_message', async () => {
+    const { executor } = poolComLinhas([{
+      batch_id: BATCH_INCIDENTE_A,
+      expected_commit: EXPECTED_COMMIT,
+      session_key: KEY_MODEL_A,
+      status: 'inconclusive',
+      has_verdict: 1,
+      updated_at: '2027-01-01T14:07:12Z',
+    }])
+    const candidates = await findPostDeploySessionsByCommit({
+      pool: executor, expectedCommit: EXPECTED_COMMIT, excludeBatchId: BATCH_INCIDENTE_B, includeCurrentBatch: true,
+    })
+    const probe = await probePostDeploySessionStatus(consoleParExato(KEY_MODEL_A, 'programador-senior', 'done'), {
+      sessionId: '', sessionKey: KEY_MODEL_A, agentId: resolveAgentIdFromSessionKey(KEY_MODEL_A),
+    })
+    const decision = decidePostDeployCommitSessionAction({ candidate: candidates[0], probeStatus: probe.status })
+    expect(decision.action).toBe('send_retry_analysis_message')
+    expect(decision.audit.fallbackToCreateNew).toBe(false)
+  })
+
+  it('(d) candidate DEAD (404 canônico) ⇒ create_new com fallbackToCreateNew=true e SEM mensagem', async () => {
+    // A sessão do outro modelo morreu no Gateway (digital da segunda sessão que o incidente criou em vão).
+    const { executor } = poolComLinhas([{
+      batch_id: BATCH_INCIDENTE_A,
+      expected_commit: EXPECTED_COMMIT,
+      session_key: KEY_MODEL_A,
+      status: 'running',
+      has_verdict: 0,
+      updated_at: '2027-01-01T11:51:10Z',
+    }])
+    const candidates = await findPostDeploySessionsByCommit({
+      pool: executor, expectedCommit: EXPECTED_COMMIT, excludeBatchId: BATCH_INCIDENTE_B, includeCurrentBatch: true,
+    })
+    // Porta real simulada só conhece a key B; sondar a key A morta devolve 404 canônico.
+    const probe = await probePostDeploySessionStatus(consoleParExato(KEY_MODEL_B), {
+      sessionId: '', sessionKey: KEY_MODEL_A, agentId: resolveAgentIdFromSessionKey(KEY_MODEL_A),
+    })
+    expect(probe.status).toBe('dead')
+
+    const decision = decidePostDeployCommitSessionAction({ candidate: candidates[0], probeStatus: probe.status })
+    expect(decision.action).toBe('create_new')
+    expect(decision.audit.fallbackToCreateNew).toBe(true)
+  })
+
+  it('(e) sonda UNKNOWN (erro não-classificado/ambíguo) ⇒ create_new com fallbackToCreateNew=true e SEM mensagem', async () => {
+    const { executor } = poolComLinhas([{
+      batch_id: BATCH_INCIDENTE_A,
+      expected_commit: EXPECTED_COMMIT,
+      session_key: KEY_MODEL_A,
+      status: 'running',
+      has_verdict: 0,
+      updated_at: '2027-01-01T11:51:10Z',
+    }])
+    const candidates = await findPostDeploySessionsByCommit({
+      pool: executor, expectedCommit: EXPECTED_COMMIT, excludeBatchId: BATCH_INCIDENTE_B, includeCurrentBatch: true,
+    })
+    // Describe ambíguo (sessão existe mas sem sinal de run nem terminal) ⇒ unknown — nunca messageável.
+    const apiAmbigua = {
+      getSessionStatus: vi.fn(async () => ({ isComplete: false, laneBusy: false })),
+    }
+    const probe = await probePostDeploySessionStatus(apiAmbigua, {
+      sessionId: '', sessionKey: KEY_MODEL_A, agentId: resolveAgentIdFromSessionKey(KEY_MODEL_A),
+    })
+    expect(probe.status).toBe('unknown')
+
+    const decision = decidePostDeployCommitSessionAction({ candidate: candidates[0], probeStatus: probe.status })
+    expect(decision.action).toBe('create_new')
+    expect(decision.audit.fallbackToCreateNew).toBe(true)
+  })
+
+  it('(f) sessão anterior do PRÓPRIO batch (lease de intenção VENCIDA) com key de modelo antigo ⇒ candidata e reutilizada', async () => {
+    // Digital exata da corretiva sub-2: o lançamento retry-scan do MESMO lote gera a key com qwen4…; a linha persistida carrega a key antiga qwen3.8-flash-next-q8… e lease já vencida ⇒ é candidata via includeCurrentBatch.
+    const state = createState({
+      candidates: [{
+        batch_id: BATCH_INCIDENTE_B,
+        expected_commit: EXPECTED_COMMIT,
+        session_key: `agent:programador-senior:analysis-monitor-qwen3.8-flash-next-q8-task-p2-1463-b${BATCH_INCIDENTE_B}-r1`,
+        status: 'running',
+        has_verdict: 0,
+        updated_at: '2027-01-01T11:51:10Z',
+      }],
+    })
+    const { verifier, executeTask } = createMocks(state, { rescueConsoleApi: consoleAlive() })
+
+    await verifier.handle(createMessage(BATCH_INCIDENTE_B))
+
+    expect(executeTask).not.toHaveBeenCalled()
+    const evt = state.records.find(r => r.evento === 'postdeploy_commit_session_attached_wait')
+    expect(evt?.payload).toMatchObject({ batchId: BATCH_INCIDENTE_B, expectedCommit: EXPECTED_COMMIT, newSessionCreated: false })
+    // A sessão do lote corrente foi PLUGADA na key antiga persistida (reutilização), não duplicada.
+    const row = state.verifications.find(v => v.batch_id === BATCH_INCIDENTE_B)
+    expect(row?.monitor_session_key).toContain('qwen3.8-flash-next-q8')
+  })
+
+  it('(g) intenção VIVA da execução corrente (lease vigente, mesmo batch) ⇒ NÃO é candidata dela mesma — guarda canônica exclui claim em andamento', async () => {
+    // O lookup por COMMIT nunca devolve a linha cujo intent_lease_expires_at está no futuro: quem decide a corrida claim×gate é o CAS. Simulado na fonte real da guarda (SQL exportado).
+    const { executor } = poolComLinhas([]) // banco já filtrou pela guarda; nada de lease vivo chega aqui.
+    const sqlModoMesmoBatch = buildPostDeployCommitSessionLookupSql({ includeCurrentBatch: true })
+    expect(sqlModoMesmoBatch).toContain(POST_DEPLOY_COMMIT_INTENT_LEASE_GUARD_SQL_FOR_TEST)
+    expect(sqlModoMesmoBatch).not.toContain('pv.batch_id <> ?')
+
+    const candidates = await findPostDeploySessionsByCommit({
+      pool: executor, expectedCommit: EXPECTED_COMMIT, excludeBatchId: BATCH_INCIDENTE_B, includeCurrentBatch: true,
+    })
+    // Sem linhas com lease vencida/nula ⇒ zero candidatos ⇒ create_new puro (fallbackToCreateNew=false), NUNCA mensagem nem attach sobre a própria intenção viva.
+    expect(candidates).toHaveLength(0)
+    const decision = decidePostDeployCommitSessionAction({ candidate: null, probeStatus: 'unknown' })
+    expect(decision.action).toBe('create_new')
+  })
+
+  it('(h) regressão do cenário ORIGINAL (mesmo modelo, outro batch) inalterada — cross-batch histórico exclui o batch corrente', async () => {
+    // Modo default (includeCurrentBatch ausente/false): SQL mantém `<> ?` e envia excludeBatchId como 2º par — comportamento idêntico ao pré-corretiva.
+    const { executor, calls } = poolComLinhas([{
+      batch_id: PREV_BATCH_ID,
+      expected_commit: EXPECTED_COMMIT,
+      session_key: PREV_SESSION_KEY,
+      status: 'running',
+      has_verdict: 0,
+      updated_at: '2027-01-01T08:00:00Z',
+    }]) as unknown as ReturnType<typeof poolComLinhas>
+    const candidates = await findPostDeploySessionsByCommit({
+      pool: executor, expectedCommit: EXPECTED_COMMIT, excludeBatchId: BATCH_INCIDENTE_B,
+    })
+    expect(candidates).toHaveLength(1)
+    expect(String(calls[0]?.sql ?? '')).toContain('pv.batch_id <> ?')
+    expect((calls[0]?.params ?? []) as unknown[]).toEqual([EXPECTED_COMMIT, BATCH_INCIDENTE_B])
+
+    // E no PostDeployVerifier o fluxo cross-batch clássico continua intacto (mesmo modelo ⇒ attach_and_wait).
+    const state = createState({
+      candidates: [{
+        batch_id: PREV_BATCH_ID,
+        expected_commit: EXPECTED_COMMIT,
+        session_key: `agent:programador-senior:analysis-monitor-qwen4-35b-a3b-cpu-${PREV_BATCH_ID}`,
+        status: 'running',
+        has_verdict: 0,
+        updated_at: '2027-01-01T08:00:00Z',
+      }],
+    })
+    const { verifier, executeTask } = createMocks(state, { rescueConsoleApi: consoleAlive() })
+    await verifier.handle(createMessage(BATCH_INCIDENTE_B))
+    expect(executeTask).not.toHaveBeenCalled()
+    expect(state.records.map(r => r.evento)).toContain('postdeploy_commit_session_attached_wait')
   })
 })
