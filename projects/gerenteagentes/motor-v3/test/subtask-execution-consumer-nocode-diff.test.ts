@@ -1,4 +1,8 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
+import { WorkspaceEnvironmentPreparer } from '../src/testing/index.js'
 import { SubtaskExecutionConsumer } from '../src/execution/SubtaskExecutionConsumer.js'
 import type { PrimitiveContext } from '../src/primitives/types.js'
 import type { QueueMessage } from '../src/queue/QueueMessage.js'
@@ -181,7 +185,11 @@ describe('SubtaskExecutionConsumer — noCode com diff real (bloqueio 5497)', ()
     )
     await consumer.handle(message)
 
+    // Bloqueio 5489/s2632: preparo do ambiente do worktree ANTES do dispatch é a
+    // primeira chamada (correção da raiz — deps hoisted sem node_modules na raiz);
+    // o segundo `env:/wt/1459/2669/a1` é o sob-demanda legítimo dentro do runGate.
     expect(callOrder).toEqual([
+      'env:/wt/1459/2669/a1',
       'prepareIntegration',
       'env:/wt/1459/integration',
       'gate:baseline:none',
@@ -210,8 +218,12 @@ describe('SubtaskExecutionConsumer — noCode com diff real (bloqueio 5497)', ()
     )
     await consumer.handle(message)
 
+    // Bloqueio 5489/s2632: noCode COM testCommand configurado agora PREPARA o
+    // ambiente do worktree antes do dispatch (deps hoisted — sem isso a suíte
+    // falha com "Cannot find package"). Sem gate injetado, não há baseline/gate.
     expect(worktrees.prepareIntegration).not.toHaveBeenCalled()
-    expect(environmentPreparer.prepare).not.toHaveBeenCalled()
+    expect(environmentPreparer.prepare).toHaveBeenCalledTimes(1)
+    expect(environmentPreparer.prepare).toHaveBeenCalledWith('/wt/1459/2669/a1')
     expect(testGate.request).not.toHaveBeenCalled()
     expect(repository.completeNoCodeExecution).toHaveBeenCalled()
     expect(repository.finishExecution).not.toHaveBeenCalled()
@@ -322,7 +334,7 @@ describe('SubtaskExecutionConsumer — noCode com diff real (bloqueio 5497)', ()
     )
     await consumer.handle(message)
 
-    expect(environmentPreparer.prepare).toHaveBeenCalledTimes(2)
+    expect(environmentPreparer.prepare).toHaveBeenCalledTimes(3) // 1 prep pré-dispatch (bloqueio 5489) + env da integração + env sob demanda no runGate
     expect(testGate.request).toHaveBeenCalledTimes(2)
     expect(testGate.request.mock.calls.every(call => call[0].phase === 'baseline')).toBe(true)
     expect(gateOutcome).toMatchObject({
@@ -332,5 +344,124 @@ describe('SubtaskExecutionConsumer — noCode com diff real (bloqueio 5497)', ()
     expect(gateOutcome?.error).toContain('baseline sob demanda')
     expect(repository.finishExecution).toHaveBeenCalled()
     expect(repository.completeNoCodeExecution).not.toHaveBeenCalled()
+  })
+})
+
+// Bloqueio 5489/s2632 — preparo do ambiente do worktree para noCode com
+// superfcie de teste configurada. Sem o fix, `noCode` pulava o preparador e a
+// suíte falhava com "Cannot find package '@nestjs/common'" (deps hoisted).
+describe('SubtaskExecutionConsumer — prepare de ambiente noCode com testCommand (bloqueio 5489)', () => {
+  function makeDeps() {
+    const repository = {
+      getExecutionContext: vi.fn().mockResolvedValue(noCodeContext),
+      getDevelopmentModelChain: vi.fn().mockResolvedValue(['modelo-a']),
+      recordModelFailure: vi.fn().mockResolvedValue(undefined),
+      recordWorkspace: vi.fn().mockResolvedValue(undefined),
+      finishExecution: vi.fn().mockResolvedValue({ ...message, messageId: 'completed-1', type: 'SUBTASK_EXECUTION_COMPLETED' }),
+      completeNoCodeExecution: vi.fn().mockResolvedValue({ ...message, messageId: 'nocode-1', type: 'SUBTASK_NO_CODE_COMPLETED' }),
+      closeDevelopmentSession: vi.fn().mockResolvedValue(undefined),
+    }
+    const worktrees = {
+      prepareIntegration: vi.fn(),
+      prepare: vi.fn().mockResolvedValue({ path: '/wt/1435/2632/a1', branch: 'motor-v3-work/subtask-1435-2632-a1', baseCommit: 'd48f5e9a' }),
+    }
+    const environmentPreparer = { prepare: vi.fn().mockResolvedValue(['root']) }
+    return { repository, worktrees, environmentPreparer }
+  }
+
+  function makeWorker() {
+    return {
+      executeTask: vi.fn().mockResolvedValue({ success: true, response: 'Doc ::DONE:: ::NO_CHANGES::', hasChanges: false, buildPassed: true, attempts: 1 }),
+      recoverCompletedTask: vi.fn(),
+    }
+  }
+
+  it('noCode COM testCommand prepara o ambiente do worktree antes do dispatch do worker (sem gate não roda baseline)', async () => {
+    // external_operation é noCode por completion_kind; com testCommand configurado
+    // a superfície de teste existe e o preparador DEVE rodar sobre workspace.path.
+    const executionContext = { ...noCodeContext, completionKind: 'external_operation' as const }
+    const { repository, worktrees, environmentPreparer } = makeDeps()
+    ;(repository.getExecutionContext as ReturnType<typeof vi.fn>).mockResolvedValue(executionContext)
+    const worker = makeWorker()
+    const callOrder: string[] = []
+    environmentPreparer.prepare.mockImplementation(async (workspacePath: string) => {
+      callOrder.push(`env:${workspacePath}`)
+      return ['root']
+    })
+    worker.executeTask.mockImplementation(async () => {
+      callOrder.push('worker')
+      return { success: true, response: 'Doc ::DONE:: ::NO_CHANGES::', hasChanges: false, buildPassed: true, attempts: 1 }
+    })
+
+    const consumer = new SubtaskExecutionConsumer(
+      repository as never, worktrees as never, worker as never, {}, {}, undefined,
+      undefined, environmentPreparer as never,
+    )
+    await consumer.handle(message)
+
+    expect(environmentPreparer.prepare).toHaveBeenCalledWith('/wt/1435/2632/a1')
+    // Antes do dispatch — o preparo não pode acontecer só dentro do runGate.
+    expect(callOrder[0]).toBe('env:/wt/1435/2632/a1')
+    expect(callOrder.indexOf('worker')).toBeGreaterThan(0)
+    // Sem testGate injetado não há baseline sob demanda nem gate de teste.
+    expect(worktrees.prepareIntegration).not.toHaveBeenCalled()
+  })
+
+  it('noCode SEM testCommand/buildCommand (analysis puro) NÃO paga custo de preparo extra', async () => {
+    const executionContext = { ...noCodeContext, completionKind: 'analysis' as const, testCommand: null, buildCommand: null }
+    const { repository, worktrees, environmentPreparer } = makeDeps()
+    ;(repository.getExecutionContext as ReturnType<typeof vi.fn>).mockResolvedValue(executionContext)
+    const worker = makeWorker()
+
+    const consumer = new SubtaskExecutionConsumer(
+      repository as never, worktrees as never, worker as never, {}, {}, undefined,
+      undefined, environmentPreparer as never,
+    )
+    await consumer.handle(message)
+
+    expect(environmentPreparer.prepare).not.toHaveBeenCalled()
+  })
+
+  it('preparador REAL executa npm ci no worktree isolado para noCode com superfcie de teste (prova funcional)', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'motor-5489-wt-'))
+    try {
+      // Superfície mínima válida p/ assertSafeNpmDirectory + findLockfiles:
+      // package.json nomeado + package-lock.json vazio; node_modules sai criado.
+      await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'wt-isolado', lockfileVersion: 3 }))
+      await writeFile(join(root, 'package-lock.json'), '{}')
+      let installCalls = 0
+      const preparer = new WorkspaceEnvironmentPreparer(async directory => {
+        installCalls += 1
+        expect(directory).toBe(root)
+        await mkdir(join(directory, 'node_modules'), { recursive: true })
+      })
+      const prepareSpy = vi.spyOn(preparer, 'prepare')
+
+      const executionContext = { ...noCodeContext, completionKind: 'external_operation' as const }
+      const repository = {
+        getExecutionContext: vi.fn().mockResolvedValue(executionContext),
+        getDevelopmentModelChain: vi.fn().mockResolvedValue(['modelo-a']),
+        recordWorkspace: vi.fn().mockResolvedValue(undefined),
+        completeNoCodeExecution: vi.fn().mockResolvedValue({ ...message, messageId: 'nc-5489', type: 'SUBTASK_NO_CODE_COMPLETED' }),
+        closeDevelopmentSession: vi.fn().mockResolvedValue(undefined),
+      }
+      const worktrees = {
+        prepareIntegration: vi.fn(),
+        prepare: vi.fn().mockResolvedValue({ path: root, branch: 'b', baseCommit: 'abc' }),
+      }
+      const worker = makeWorker()
+
+      // Sem testGate (superfície vem só do testCommand) — o fix deve preparar.
+      const consumer = new SubtaskExecutionConsumer(
+        repository as never, worktrees as never, worker as never, {}, {}, undefined,
+        undefined, preparer as never,
+      )
+      await consumer.handle(message)
+
+      expect(prepareSpy).toHaveBeenCalledWith(root)
+      expect(installCalls).toBe(1)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
   })
 })

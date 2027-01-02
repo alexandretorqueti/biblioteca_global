@@ -454,7 +454,21 @@ export class SubtaskExecutionConsumer {
           ? { baseBranch: lineage.lineageBranch, lineageFallbackBase: execution.baseBranch }
           : { baseBranch: execution.baseBranch }),
       })
-      if (this.environmentPreparer && !noCode) await this.environmentPreparer.prepare(workspace.path)
+      // Bloqueio 5489/s2632 — noCode COM gate configurado também prepara o
+      // ambiente ANTES do dispatch. Sem isto, a suíte do monorepo roda sem os
+      // node_modules da raiz e falha com "Cannot find package '@nestjs/common'"
+      // (deps hoisted; mesma família do incidente 1902): o preparo sob demanda
+      // dentro de `createDifferentialGateCallback` só acontece DENTRO do runGate,
+      // tarde demais para o worker executar testes durante a própria sessão.
+      // Com completion_kind analysis puro NÃO há testCommand/testGate: mantém-se
+      // o comportamento atual (sem preparo extra — análise não paga esse custo).
+      const hasConfiguredTestSurface = Boolean(
+        String(execution.testCommand ?? '').trim()
+        || String(execution.buildCommand ?? '').trim(),
+      )
+      if (this.environmentPreparer && (!noCode || hasConfiguredTestSurface)) {
+        await this.environmentPreparer.prepare(workspace.path)
+      }
     } catch (error) {
       // Se a branch de integração não existe (ambiente completamente perdido),
       // resetar subtarefas para pendente e tarefa para pronta

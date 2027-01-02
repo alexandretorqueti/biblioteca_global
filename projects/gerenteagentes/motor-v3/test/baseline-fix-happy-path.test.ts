@@ -328,9 +328,16 @@ describe('ensureOnDemandBaseline — retry de ambiente no ramo de retomada tamb�
 
     // Apenas o 1º runBaseline rodou; o retry foi recusado ANTES do 2º gate.
     expect(consumerGate.request).toHaveBeenCalledTimes(1)
-    // O prepare da integração aconteceu só uma vez (o legítimo, pré-1º-baseline);
-    // o do retry — que instalaria ambiente sobre a sujeira — foi suprimido.
-    expect(environment.prepare).toHaveBeenCalledTimes(1)
+    // Bloqueio 5489/s2632 + contrato original: no_code_change COM testCommand
+    // agora prepara o ambiente do worktree ANTES do dispatch (+1 chamada legítima,
+    // antes de qualquer gate); depois o prepare da integração aconteceu só uma vez
+    // (o legítimo, pré-1º-baseline) e o do retry — que instalaria ambiente sobre a
+    // sujeira — segue suprimido pela guarda.
+    expect(environment.prepare.mock.calls.map(call => call[0])).toEqual([
+      '/worktree',
+      integration.integrationPath,
+    ])
+    expect(environment.prepare).toHaveBeenCalledTimes(2)
     expect(gateOutcome).toBeDefined()
     expect(gateOutcome!.success).toBe(false)
     expect(String(gateOutcome!.error)).toContain(WAIT_CODE)
