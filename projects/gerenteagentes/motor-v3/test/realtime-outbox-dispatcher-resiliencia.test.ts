@@ -26,7 +26,11 @@ function linhaOutbox(eventId: string, perTaskSeq = 1) {
 const SELECT = 'FROM realtime_event_outbox o'
 const INSERT = 'INSERT INTO realtime_event_outbox'
 const UPDATE_FAILED = "delivery_status = 'failed'"
-const UPDATE_DEAD = "delivery_status = 'dead'" // task-p2-1359 (subtarefa 1)
+// postdeploy-e7252fef-1359/2819: token conta APENAS a instrução de transição ('SET …').
+// A SELECT do dispatcher passou a carregar a subcoluna correlacionada dead_anteccessor_seq,
+// cujo WHERE contém o literal `dead.delivery_status = 'dead'`; sem o prefixo SET, chamadasPor
+// somaria cada SELECT ao contador e mascara/enganaria a asserção de transição única.
+const UPDATE_DEAD = "SET delivery_status = 'dead'" // task-p2-1359 (subtarefa 1)
 const UPDATE_PUBLISHED = "delivery_status = 'published'"
 
 /** Linha fake para os testes de teto/backoff por linha (task-p2-1359, subtarefa 1). */

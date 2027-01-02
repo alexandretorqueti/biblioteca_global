@@ -207,13 +207,17 @@ Tabela: `migrations/0085_realtime_event_outbox.sql` — UNIQUE em `event_id`, í
 `motor-v3/src/realtime/RealtimeOutboxDispatcher.ts` (162 linhas). Loop de 1s (`intervalMs ?? 1_000`,
 `timer.unref()`), com guarda de reentrância (`flushing`).
 
-**Ordenação por tarefa (head-of-line com janela de desordem — task-p2-1359):** um antecessor da
+**Ordenação por tarefa (head-of-line com janela de desordem — task-p2-1359; bypass de dead — postdeploy-3ad93856-1436/2819):** um antecessor da
 mesma tarefa bloqueia a linha somente se ainda puder ser entregue E estiver perto: dentro da janela
-de N sequências (`disorderWindowN`, default 5); ou `pending`/`dead` em qualquer distância (buraco
-real que ainda pode/precisa ser entregue); ou `failed` dentro do seu backoff
-(`next_attempt_at > NOW()`). Linhas `published`/`superseded` nunca bloqueiam; um `failed` fora da
-janela e com backoff vencido é **puladо** — o salto é registrado em log estruturado (um por
-ciclo/linha). A própria linha só entra na seleção quando seu backoff venceu:
+de N sequências (`disorderWindowN`, default 5); ou `pending` em qualquer distância (buraco real que
+ainda pode/precisa ser entregue); ou `failed` dentro do seu backoff (`next_attempt_at > NOW()`).
+**Linhas `dead` são buracos TERMINAIS e nunca bloqueiam**: esgotadas no teto de tentativas, saem da
+seleção para sempre e suas sucessoras são publicadas atravessando o buraco — cada uma registra um
+evento estruturado `realtime_outbox_dead_bypass` (um por linha/ciclo), assim como o salto de
+`failed`. Linhas `published`/`superseded` também nunca bloqueiam. Consequência esperada:
+**lacunas de `per_task_seq` na sequência publicada após um buraco terminal** (já era verdade para
+`failed`; agora também para `dead`) — consumidores não devem assumir sequência contínua.
+A própria linha só entra na seleção quando seu backoff venceu:
 
 ```sql
 SELECT ... FROM realtime_event_outbox o
@@ -223,15 +227,19 @@ SELECT ... FROM realtime_event_outbox o
         SELECT 1 FROM realtime_event_outbox earlier
          WHERE earlier.task_id = o.task_id
            AND earlier.per_task_seq < o.per_task_seq
-           AND earlier.delivery_status NOT IN ('published', 'superseded')
+           AND earlier.delivery_status NOT IN ('published', 'superseded', 'dead') -- postdeploy-3ad93856-1436/2819: buraco terminal fora das candidatas a bloqueadora
            AND (earlier.per_task_seq > CAST(o.per_task_seq AS SIGNED) - ?
-             OR earlier.delivery_status IN ('pending', 'dead')
+             OR earlier.delivery_status = 'pending'
              OR (earlier.delivery_status IN ('failed') AND earlier.next_attempt_at > NOW()))))
  ORDER BY o.task_id ASC, o.per_task_seq ASC LIMIT 100
 ```
 
 (`?` = `disorderWindowN`; teto de tentativas por linha `maxLineAttempts` → linha esgotada vira
 `dead` e sai da seleção — ver migration motor `0019_realtime_outbox_dead_backoff`.)
+
+O mesmo critério vale para a âncora de re-emissão no `RealtimeMutationBoundary.seqAncora`: apenas
+bloqueadoras vivas (`pending`; `failed` enquanto viva na fila) ancoram — `dead` não ancora mais
+(postdeploy-3ad93856-1436/2819).
 
 `task_id = 0` é a raia isolada da atividade do motor (seção 5). A ordem por tarefa é mantida dentro
 da janela; fora dela, um único `failed` com backoff longo deixa de prender a cauda inteira da tarefa

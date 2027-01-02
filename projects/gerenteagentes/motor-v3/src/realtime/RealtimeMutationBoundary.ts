@@ -205,12 +205,7 @@ export class RealtimeMutationBoundary {
    *   (última escrita CONFIRMADA pelo despachante). Enquanto a linha do destino
    *   corrente não for entregue, o reconciliador não cria segunda linha nem
    *   queima attempts contra buraco conhecido — o loop da evidência 1415/1416;
-   * - a sequência da re-emissão é REANCORADA para além de qualquer linha que o
-   *   gate R3 do dispatcher (subtarefa 2) ainda considera bloqueante em
-   *   qualquer distância ('pending'/'dead'). Sem isso, com buracos antigos
-   *   published em seq high, a linha nova (pending) ficaria em seq low e a
-   *   subtração unsigned `per_task_seq - N` do gate estouraria
-   *   ER_DATA_OUT_OF_RANGE, derrubando o ciclo inteiro de entrega.
+   * - a sequência da re-emissão é REANCORADA para além de qualquer bloqueadora VIVA que o gate R3 do dispatcher ainda considere em QUALQUER distância ('pending'; 'failed' conta enquanto viva na fila; postdeploy-3ad93856-1436/2819: 'dead' é buraco terminal e não conta mais). Sem isso, com buracos antigos published em seq high, a linha nova (pending) ficaria em seq low e a subtração unsigned `per_task_seq - N` do gate estouraria ER_DATA_OUT_OF_RANGE, derrubando o ciclo inteiro de entrega.
    * Eventos canônicos de status também supersede obsoletas da própria tarefa,
    * mantendo um único transportador vivo por destino.
    * Retorna o evento publicado ou `null` (sem divergência / tarefa inexistente).
@@ -652,15 +647,13 @@ export class RealtimeMutationBoundary {
    * 3. `failed` em backoff com o destino corrente → idem, aguarda a janela.
    * 4. Nenhum transportador do destino: obsoletas do mesmo tipo viram
    *    'superseded' e a nova linha é inserida REANCORADA — `MAX(per_task_seq)`
-   *    entre toda a vida que o gate R3 do dispatcher (subtarefa 2) considera
-   *    bloqueante em qualquer distância ('pending'/'dead') + 1. Assim a
-   *    subtração unsigned `per_task_seq - N` do gate jamais recebe linha nova
-   *    em seq low (causa da regressão ER_DATA_OUT_OF_RANGE do ciclo de entrega
-   *    observado no primeiro run desta subtarefa).
-   *
-   * 'dead' é mantida como bloqueadora (fora da seleção do despachante por
-   * construção — nunca seria entregue de qualquer forma; marcá-la superseded
-   * seria reinterpretar a política de dead da subtarefa 1, fora deste escopo).
+   *    entre as bloqueadoras VIVAS da tarefa (gate R3 do dispatcher: 'pending';
+   *    postdeploy-3ad93856-1436/2819: 'failed' conta enquanto viva na fila) + 1.
+   *    Assim a subtração unsigned `per_task_seq - N` do gate jamais recebe linha
+   *    nova em seq low (causa da regressão ER_DATA_OUT_OF_RANGE do ciclo de entrega
+   *    observado no primeiro run desta subtarefa). Linhas 'dead' não ancoram mais:
+   *    são buracos terminais já destravados pelo bypass — segurar o apêndice atrás
+   *    delas era exatamente o head-of-line permanente corrigido nesta subtarefa.
    * Linhas com `status IS NULL` (contadores, eventos antigos) nunca são
    * escolhidas como transportador de status.
    */
@@ -728,15 +721,13 @@ export class RealtimeMutationBoundary {
 
   /**
    * Sequência-alvo para reancoragem: 1 + MAX(per_task_seq) entre as linhas da
-   * tarefa que o gate R3 do dispatcher ainda trata como bloqueadoras a
-   * qualquer distância ('pending', 'dead'). Sem linhas assim, devolve 0
-   * (sentinela: "sem âncora").
+   * tarefa que o gate R3 do dispatcher ainda trata como bloqueadoras VIVAS a qualquer distância ('pending'; postdeploy-3ad93856-1436/2819: 'failed' conta enquanto viva na fila; 'dead' é buraco terminal e nunca mais conteia). Sem linhas assim, devolve 0 (sentinela: "sem âncora").
    */
   private async seqAncora(connection: PoolConnection, taskId: number): Promise<number> {
     const [rows] = await connection.query<RowDataPacket[]>(
       `SELECT COALESCE(MAX(per_task_seq), 0) AS max_viva
          FROM realtime_event_outbox
-        WHERE task_id = ? AND delivery_status IN ('pending', 'dead')`,
+        WHERE task_id = ? AND delivery_status IN ('pending', 'failed')`,
       [taskId],
     )
     const maxViva = Number(rows[0]?.max_viva ?? 0)

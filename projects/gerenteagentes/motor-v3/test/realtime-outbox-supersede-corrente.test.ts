@@ -1,7 +1,10 @@
-// task-p2-1359 (subtarefa 1 / bloqueio pós-deploy 2630): supersede por status corrente + dead fora da janela.
+// task-p2-1359 (subtarefa 1 / bloqueio pós-deploy 2630) + postdeploy-3ad93856-1436/2819:
+// supersede por status corrente + 'dead' como buraco terminal que NUNCA bloqueia.
 // Evidência do incidente: tarefa 1409 id=199067 'dead' em seq 1 travava seq 2..24 permanentemente;
-// 759/760 linhas pending do projeto 640 bloqueadas por antecessores 'dead'. Correção: 'dead' só
-// bloqueia dentro da janela de desordem N; supersede marca como obsoletas as linhas pendentes cujo
+// 759/760 linhas pending do projeto 640 bloqueadas por antecessores 'dead'. 2630 tirou o bloqueio
+// a qualquer distância mas ainda o mantinha DENTRO da janela N — como 'dead' nunca é resolvida,
+// o head-of-line persistia para a cauda próxima (achado 3ad93856-1436). 2819: 'dead' não bloqueia
+// em NENHUMA distância; supersede marca como obsoletas as linhas pendentes cujo
 // destino difere do status corrente derivado pela fonte canônica (tarefas/DerivedTaskStatusResolver).
 import { describe, expect, it, vi } from 'vitest'
 import { RealtimeOutboxDispatcher, STATUS_CACHE_TTL_MS_DEFAULT } from '../src/realtime/RealtimeOutboxDispatcher.js'
@@ -36,10 +39,10 @@ function linha(eventId: string, taskId: number, perTaskSeq: number, opts?: Parti
   }
 }
 
-/** Aplica a MESMA regra SQL da nova cláusula NOT EXISTS sobre a fila fake.
- * Espelho fiel do WHERE real: antecessor bloqueia se NÃO publicado/supersedas E
- * (dentro da janela N | pending em qualquer distância | dead dentro da janela |
- * failed com next_attempt_at no futuro). */
+/** Aplica a MESMA regra SQL da cláusula NOT EXISTS sobre a fila fake.
+ * Espelho fiel do WHERE real (postdeploy-3ad93856-1436/2819): antecessor bloqueia se
+ * NÃO publicado/superseded/dead E (dentro da janela N | pending em qualquer distância |
+ * failed com next_attempt_at no futuro). 'dead' é buraco terminal e nunca bloqueia. */
 /** Espelho fiel do WHERE da claim SQL (NOT EXISTS + gating IN ('pending','failed')). */
 function elegiveis(rows: LinhaFake[], janelaN: number, opts?: { backoffVigenteIds?: Set<string> }): LinhaFake[] {
   const backoff = opts?.backoffVigenteIds ?? new Set<string>()
@@ -47,11 +50,10 @@ function elegiveis(rows: LinhaFake[], janelaN: number, opts?: { backoffVigenteId
   return rows.filter((o) => ['pending', 'failed'].includes(o.delivery_status)).filter((o) => !rows.some((e) => (
     e.task_id === o.task_id &&
     e.per_task_seq < o.per_task_seq &&
-    !['published', 'superseded'].includes(e.delivery_status) &&
+    !['published', 'superseded', 'dead'].includes(e.delivery_status) &&
     (
       e.per_task_seq > o.per_task_seq - janelaN ||
       e.delivery_status === 'pending' ||
-      (e.delivery_status === 'dead' && e.per_task_seq > o.per_task_seq - janelaN) ||
       (e.delivery_status === 'failed' && backoff.has(String(e.event_id)))
     )
   )))
@@ -128,9 +130,11 @@ function poolSupersede(opts: {
       // Claim real do dispatcher: janela N vem dos params; espelha o gating pending/failed da query.
       const janelaN = Number(params?.[0] ?? 5)
       const elegiveisRows = elegiveis(estado.rows.filter((r) => ['pending','failed'].includes(r.delivery_status)), janelaN)
-      // Linha completa como o SELECT real projeta (publishRow precisa de todos os campos).
+      // Linha completa como o SELECT real projeta (publishRow precisa de todos os campos),
+      // incluindo a subcoluna correlacionada dead_anteccessor_seq (2819: log de bypass).
       return wrap(elegiveisRows.map((r) => ({
         event_id: r.event_id, task_id: r.task_id, source_task_id: r.source_task_id ?? null, project_id: r.project_id ?? null, subtask_id: r.subtask_id ?? null, type: r.type, previous_status: r.previous_status ?? null, status: r.status ?? null, payload: JSON.stringify(r.payload ?? {}), per_task_seq: r.per_task_seq, attempts: r.attempts ?? 0, next_attempt_ms: r.next_attempt_ms ?? null, created_at: r.created_at ?? AGORA_ISO_FAKE,
+        dead_anteccessor_seq: estado.rows.filter((d) => d.task_id === r.task_id && d.delivery_status === 'dead' && d.per_task_seq < r.per_task_seq).reduce((m, d) => Math.max(m, d.per_task_seq), 0) || null,
       })))
     }
     if (sql.includes('INSERT INTO realtime_event_outbox')) return [{ affectedRows: 1 }] // projeções activity/diagnostics fora do escopo deste teste.
@@ -147,13 +151,14 @@ function poolSupersede(opts: {
   return { estado, pool, connection, getAgora: () => agora, avancarRelogio: (ms: number) => { agora += ms }, setAgora: (v: number) => { agora = v } }
 }
 
-describe('RealtimeOutboxDispatcher — dead fora da janela + supersede por status corrente (task-p2-1359/2630)', () => {
+describe('RealtimeOutboxDispatcher — dead terminal nunca bloqueia + supersede por status corrente (task-p2-1359/2630 + postdeploy-3ad93856-1436/2819)', () => {
   it('(A) antecessor dead FORA da janela de desordem NÃO bloqueia sucessor pending', async () => {
     const t = poolSupersede({ linhasIniciais: [linha('evt-dead-seq1', 42, 1, { delivery_status: 'dead' })] })
     const dispatcher = new RealtimeOutboxDispatcher(t.pool as never, { now: () => t.getAgora(), endpoint: undefined })
 
     // Regra SQL pura exercida diretamente (o mock do claim já aplica elegiveis()):
-    // CORREÇÃO (task-p2-1359): dead fora da janela NÃO bloqueia — antecessor seq=1 está a distância 6 > N=5.
+    // dead fora da janela NÃO bloqueia — antecessor seq=1 está a distância 6 > N=5
+    // (e desde 2819 também não bloquearia DENTRO da janela).
     // Regra espelhada em `elegiveis()` abaixo prova o comportamento novo; o mock de claim já aplica essa regra.
     // O mock só devolve linhas pending/failed (gating IN real da query): dead fica fora do resultado — mas o ponto é que ELE NÃO BLOQUEIA mais.
     expect(elegiveis([linha('d', 42, 1, { delivery_status: 'dead' }), linha('s', 42, 7)], 5).map((r) => r.event_id)).toEqual(['s'])
@@ -161,14 +166,14 @@ describe('RealtimeOutboxDispatcher — dead fora da janela + supersede por statu
     await dispatcher.flush()
     // A claim real usa NOT EXISTS + CAST(... AS SIGNED); identificar por esse trecho garante que estamos olhando para ela.
     const claim = t.estado.queries.find((q) => /earlier\.per_task_seq > CAST\(o\.per_task_seq AS SIGNED\)/.test(q.sql))!
-    // A claim SQL emite DOIS placeholders da mesma janela N (geral + dead) — confere valores numéricos e igualdade entre si.
+    // postdeploy-3ad93856-1436/2819: a claim SQL emite UM ÚNICO placeholder da janela N
+    // ('dead' não tem mais cláusula própria — buraco terminal nunca bloqueia).
     const paramsClaim = Array.isArray(claim.params) ? claim.params : []
-    if (!Array.isArray(claim.params) || claim.params.length < 2) throw new Error(`params inválidos para a janela de desordem: ${JSON.stringify(claim.params)}`)
+    if (!Array.isArray(claim.params) || claim.params.length < 1) throw new Error(`params inválidos para a janela de desordem: ${JSON.stringify(claim.params)}`)
     expect(Number(paramsClaim[0])).not.toBeNaN()
-    expect(Number(paramsClaim[1])).not.toBeNaN()
-    expect(String(paramsClaim[0])).toBe(String(paramsClaim[1])) // mesma janela nos dois lugares
-    expect(String(claim.sql)).toContain("earlier.delivery_status IN ('pending')")
-    expect(String(claim.sql)).toContain("earlier.delivery_status IN ('dead') AND earlier.per_task_seq > CAST(o.per_task_seq AS SIGNED) - ?")
+    expect(String(claim.sql)).toContain("OR earlier.delivery_status = 'pending'")
+    expect(String(claim.sql)).toContain("AND earlier.delivery_status NOT IN ('published', 'superseded', 'dead')")
+    expect(String(claim.sql)).not.toContain("earlier.delivery_status IN ('dead')") // cláusula dead-dentro-da-janela removida pela 2819
   })
 
   it('(A) antecessor pending FORA da janela CONTINUA bloqueando (semântica preservada)', () => {
@@ -176,17 +181,29 @@ describe('RealtimeOutboxDispatcher — dead fora da janela + supersede por statu
     expect(elegivel.map((r) => r.event_id)).not.toContain('s') // seq 8 está fora de [3..7] mas antecessor é pending → qualquer distância bloqueia.
   })
 
-it('(A) antecessor dead DENTRO da janela bloqueia sucessor pending (ordem garantida enquanto o backlog resolve)', async () => {
-    // Regra espelhada em `elegiveis()`:
-    // - dead dentro de [seq-N+1 .. seq-1] BLOQUEIA — mantém ordem até o supersede limpar o backlog obsoleto;
-    // - fora da janela NÃO bloqueia mais (correção task-p2-1359).
-    // Dead DENTRO de [seq-N+1 .. seq-1] ainda bloqueia o sucessor → lista vazia (sucessor não sai como elegível).
-    expect(elegiveis([linha('d', 42, 3, { delivery_status: 'dead' }), linha('s', 42, 7)], 5).map((r) => r.event_id)).toEqual([])
+it('(A) antecessor dead DENTRO da janela NÃO bloqueia mais o sucessor pending (postdeploy-3ad93856-1436/2819)', async () => {
+    // Evolução da política: 2630 liberou dead fora da janela mas ainda o mantinha bloqueador
+    // DENTRO da janela N — como 'dead' nunca é resolvida, isso preservava um head-of-line
+    // permanente para a cauda próxima. 2819: dead é buraco TERMINAL e nunca bloqueia,
+    // em nenhuma distância (nem na janela N). O bypass é logado por linha/ciclo.
+    expect(elegiveis([linha('d', 42, 3, { delivery_status: 'dead' }), linha('s', 42, 7)], 5).map((r) => r.event_id)).toEqual(['s'])
 
-    const t = poolSupersede({ linhasIniciais: [linha('evt-dead-seq3', 42, 3, { delivery_status: 'dead' })] })
-    const dispatcher = new RealtimeOutboxDispatcher(t.pool as never, { now: () => t.getAgora() })
-    await dispatcher.flush()
-    void t; void dispatcher
+    const t = poolSupersede({ linhasIniciais: [
+      linha('evt-dead-seq3', 42, 3, { delivery_status: 'dead' }),
+      linha('evt-sucessor-seq7', 42, 7),
+    ] })
+    const logsErr = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const dispatcher = new RealtimeOutboxDispatcher(t.pool as never, { now: () => t.getAgora() })
+      await dispatcher.flush()
+      // Bypass registrado em log estruturado único por linha/ciclo (subcoluna dead_anteccessor_seq).
+      const logsBypass = logsErr.mock.calls.map(([arg]) => String(arg)).filter((l) => l.includes('"event":"realtime_outbox_dead_bypass"'))
+      expect(logsBypass.length).toBe(1)
+      const logJson = JSON.parse(logsBypass[0]!) as { taskId?: number; perTaskSeqBloqueador?: number; linhaDestravada?: string }
+      expect(logJson.taskId).toBe(42)
+      expect(logJson.perTaskSeqBloqueador).toBe(3)
+      expect(logJson.linhaDestravada).toBe('evt-sucessor-seq7')
+    } finally { logsErr.mockRestore() }
 })
 
 it('(B/C) supersede marca apenas linhas com status <> corrente; published/superseded/dead nunca tocadas; log único por tarefa/ciclo', async () => {
@@ -278,7 +295,7 @@ it('(B) config statusCacheTtlMs aceita override', () => {
     const dispatcher = new RealtimeOutboxDispatcher(pool, {})
     await dispatcher.flush()
     const claim = queries.find((s) => s.includes(SELECT))!
-    expect(claim.match(/CAST\(o\.per_task_seq AS SIGNED\)/g)?.length ?? 0).toBeGreaterThanOrEqual(2) // janela geral + condição do dead.
+    expect(claim.match(/CAST\(o\.per_task_seq AS SIGNED\)/g)?.length ?? 0).toBeGreaterThanOrEqual(1) // janela geral (2819 removeu a cláusula do dead).
     expect(claim).not.toMatch(/o\.per_task_seq - \?/) // nunca subtração sem cast.
   })
 })
