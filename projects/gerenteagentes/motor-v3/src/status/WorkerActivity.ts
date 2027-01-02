@@ -1,5 +1,5 @@
 import type { Pool, RowDataPacket } from 'mysql2/promise'
-import { isMotorIdleSql } from '../shared/motorIdlePredicate.js'
+import { resolvePostDeployGate } from '../shared/motorIdlePredicate.js'
 
 export type WorkerRole = 'analyst' | 'developer' | 'manager'
 
@@ -212,7 +212,22 @@ export class WorkerActivityService {
         pendingCount: waiting.length,
       }
     }
-    if (waiting.length > 0 && !await this.readMotorIdle()) {
+    // Gate ÚNICO compartilhado com PostDeployVerifier.pipelineIsIdleForPostDeploy:
+    // flag motor.postdeploy.require_idle DESLIGADA ⇒ o resolver devolve
+    // active=false e este card NUNCA pinta 'waiting_motor', mesmo com pipeline
+    // ativo (anexo Alexandre, consolidado 2026-12-31: decisor×display na MESMA
+    // decisão). Falha de consulta degrada para repouso — endpoint não cai.
+    let postDeployPipelineActive = true
+    try {
+      postDeployPipelineActive = (await resolvePostDeployGate(this.pool)).active
+    } catch {
+      // Fail-open alinhado ao PostDeployVerifier.pipelineIsIdleForPostDeploy:
+      // sem a decisão do gate NÃO se pode afirmar pipeline ativo — degrada para
+      // repouso (active=true), o card cai para 'idle' em vez de pintar
+      // 'waiting_motor' com base numa consulta que falhou.
+      postDeployPipelineActive = true
+    }
+    if (!postDeployPipelineActive && waiting.length > 0) {
       // Motor trabalhando + verificação pendente/yieldada ⇒ o card mostra a
       // PRÓXIMA tarefa (FIFO por created_at) — a que ia rodar ou que foi
       // pausada pelo yield enquanto o pipeline estava ocupado.
@@ -238,7 +253,7 @@ export class WorkerActivityService {
     try {
       const [rows] = await this.pool.query<PostDeployWorkingRow[]>(`
         SELECT e.execution_id,
-               CAST(COALESCE(NULLIF(t.external_id, ''), CAST(t.id AS CHAR))) AS CHAR) AS task_id,
+               COALESCE(NULLIF(t.external_id, ''), CAST(t.id AS CHAR)) AS task_id,
                t.titulo AS titulo,
                pv.batch_id AS batch_id
           FROM motor_active_executions e
@@ -266,7 +281,7 @@ export class WorkerActivityService {
       const [rows] = await this.pool.query<PostDeployPendingRow[]>(`
         SELECT pv.batch_id AS batch_id,
                pv.status AS status,
-               CAST(COALESCE(NULLIF(t.external_id, ''), CAST(t.id AS CHAR))) AS CHAR) AS task_id,
+               COALESCE(NULLIF(t.external_id, ''), CAST(t.id AS CHAR)) AS task_id,
                t.titulo AS titulo
           FROM motor_postdeploy_verifications pv
           INNER JOIN deploy_batches db ON db.batch_id = pv.batch_id AND db.status = 'succeeded'
@@ -282,20 +297,7 @@ export class WorkerActivityService {
     }
   }
 
-  /**
-   * Gate de repouso do motor — MESMA SQL canônica do pipeline_idle do
-   * PostDeployVerifier (motorIdlePredicate): quem decide e quem exibe
-   * compartilham a decisão. Falha de consulta ⇒ assume repouso (caminho
-   * conservador: sem evidência de motor trabalhando, não pinta waiting_motor).
-   */
-  private async readMotorIdle(): Promise<boolean> {
-    try {
-      const [rows] = await this.pool.query<Array<RowDataPacket & { active: number | string | null }>>(isMotorIdleSql())
-      return Number(rows?.[0]?.active ?? 0) === 0
-    } catch {
-      return true
-    }
-  }
+
 
   private async readMotorState(): Promise<boolean> {
     try { return await this.motorActivityGate?.isActive() ?? true } catch { return true }

@@ -1135,6 +1135,41 @@ export class MySqlDevelopmentExecutionRepository {
   }
 
   /**
+   * Rota canônica de recuperação (tarefa 1425 / subtarefa 2599): quando a
+   * recuperação de sessão DEV é acionada com `subtarefas.workspace_*` NULL mas
+   * existe vínculo durável em `tarefa_contextos_execucao`, resolve o worktree
+   * por lá — linha mais recente (`ORDER BY id DESC LIMIT 1`) da fase
+   * development, estado vivo ou fechado. Uso EXCLUSIVO do caminho de
+   * recuperação; claim normal e verificação não chamam este método.
+   */
+  async getRecoveryWorkspaceFallback(
+    taskId: string,
+    subtaskId: number,
+  ): Promise<{ sourceContextId: number; worktreePath: string | null; branchName: string | null } | null> {
+    const [rows] = await this.pool.query<Array<RowDataPacket & { context_id: number | string; worktree_path: string | null; branch_name: string | null }>>(
+      `SELECT c.id AS context_id, c.worktree_path, c.branch_name
+         FROM tarefa_contextos_execucao c
+         INNER JOIN tarefas t ON t.id = c.tarefa_id
+        WHERE (t.external_id = ? OR CAST(t.id AS CHAR) = ?)
+          AND c.subtarefa_id = ?
+          AND c.fase = 'development'
+          AND c.estado IN ('active', 'checkpoint_requested', 'awaiting_human', 'ready_to_resume', 'closed')
+          AND c.worktree_path IS NOT NULL
+          AND c.branch_name IS NOT NULL
+        ORDER BY c.id DESC
+        LIMIT 1`,
+      [taskId, taskId, subtaskId],
+    )
+    const row = rows[0]
+    if (!row) return null
+    return {
+      sourceContextId: Number(row.context_id),
+      worktreePath: row.worktree_path == null ? null : String(row.worktree_path),
+      branchName: row.branch_name == null ? null : String(row.branch_name),
+    }
+  }
+
+  /**
    * Sessão DEV considerada viva para o conflito de execução. Além da janela de
    * atividade, exige vínculo (runtime_session_id) ou lease 'development' vivo:
    * sessão órfã stale sem vínculo (dead zone do incidente 2026-11-18) deixa de
@@ -1188,6 +1223,29 @@ export class MySqlDevelopmentExecutionRepository {
     const [rows] = await this.pool.query<Array<RowDataPacket & { total: number | string }>>(
       `SELECT COUNT(*) AS total FROM motor_agent_sessions mas
         WHERE mas.subtarefa_id=? AND mas.status='active' AND mas.purpose='development'
+          AND mas.runtime_session_id IS NOT NULL`,
+      [subtaskId],
+    )
+    return Number(rows[0]?.total ?? 0) > 0
+  }
+
+  /**
+   * Sessão 'baseline_fix' ativa da subtarefa (bloqueio 5466 / subtarefa 2605,
+   * 2026-12-31). O contrato do baseline-fix é editar o worktree de integração
+   * SEM commitar — quem commita é `persistBaselineCorrection`, conduzida pelo
+   * DevelopmentSessionRecoveryReconciler (que já varre purpose IN
+   * ('development','baseline_fix')). `hasActiveDevelopmentSession` filtra só
+   * purpose='development' e por isso IGNORAVA a sessão ativa: a reentrega pós
+   * -swap abria execução paralela, rodava baseline sobre a working tree suja e
+   * carimbava o commit limpo como verde. Este método é dedicado (sem tocar na
+   * semântica dos chamadores de hasActiveDevelopmentSession) e exige vínculo
+   * runtime_session_id: sessão ativa sem vínculo é a dead zone que o
+   * reconciliador fecha como órfã e nunca deve travar o fluxo para sempre.
+   */
+  async hasActiveBaselineFixSession(subtaskId: number): Promise<boolean> {
+    const [rows] = await this.pool.query<Array<RowDataPacket & { total: number | string }>>(
+      `SELECT COUNT(*) AS total FROM motor_agent_sessions mas
+        WHERE mas.subtarefa_id=? AND mas.status='active' AND mas.purpose='baseline_fix'
           AND mas.runtime_session_id IS NOT NULL`,
       [subtaskId],
     )

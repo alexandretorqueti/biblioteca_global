@@ -123,6 +123,10 @@ export class RealtimeMutationBoundary {
       payload?: Record<string, unknown>
       counters?: Record<string, number>
       after?: DerivedTaskStatus
+      /** task-p2-1359/2631: âncora de sequência/reaproveitamento vindos de publicarSeDivergente. */
+      perTaskSeq?: number
+      reutilizarEventoId?: string
+      reutilizarPreviousStatus?: string | null
     } = {},
   ): Promise<RealtimeOutboxEvent[]> {
     const identityResult = await connection.query<TaskIdentity[]>(
@@ -136,8 +140,12 @@ export class RealtimeMutationBoundary {
     if (!identity) return []
     const after = options.after ?? await new DerivedTaskStatusResolver(connection).resolve(String(identity.external_id ?? identity.id))
     const events: RealtimeOutboxEvent[] = []
-    const enqueue = async (event: Omit<RealtimeOutboxEvent, 'eventId' | 'perTaskSeq' | 'createdAt'>) => {
-      events.push(await this.insertEvent(connection, identity, event))
+    const enqueue = async (
+      event: Omit<RealtimeOutboxEvent, 'eventId' | 'perTaskSeq' | 'createdAt'>,
+      reutilizarEventoId?: string,
+      perTaskSeqOverride?: number,
+    ) => {
+      events.push(await this.insertEvent(connection, identity, event, reutilizarEventoId, perTaskSeqOverride))
     }
     if (options.type?.startsWith('subtask.') && options.subtaskId != null) {
       await enqueue({
@@ -151,16 +159,26 @@ export class RealtimeMutationBoundary {
       await enqueue({
         taskId: identity.id, sourceTaskId: identity.external_id, projectId: this.realtimeTenantProjectId,
         subtaskId: options.subtaskId ?? null, type: 'task.status.changed',
-        previousStatus: before, status: after, payload: { previousStatus: before, status: after },
-      })
+        previousStatus: options.reutilizarPreviousStatus ?? before, status: after,
+        payload: { previousStatus: options.reutilizarPreviousStatus ?? before, status: after },
+      }, options.reutilizarEventoId, options.perTaskSeq)
     }
     const counters = options.counters ?? (options.type?.startsWith('subtask.') ? await this.readCounters(connection, identity.id) : undefined)
     if (counters) {
+      // task-p2-1359/2631: contadores seguem LOGICAMENTE o transportador de
+      // status, nunca a sua própria sequência física. Se uma linha de status
+      // viva foi reaproveitada/ancorada para `after`, a de contadores é
+      // reancorada JUNTO (seq imediatamente posterior) — otherwise ela viraria
+      // o buraco novo da sequência (pendente em seq low prendendo o transportador
+      // em seq high pelo gate R3 do dispatcher).
+      const countersSeq = options.perTaskSeq != null
+        ? (after !== before ? options.perTaskSeq + 1 : options.perTaskSeq)
+        : undefined
       await enqueue({
         taskId: identity.id, sourceTaskId: identity.external_id, projectId: this.realtimeTenantProjectId,
         subtaskId: options.subtaskId ?? null, type: 'task.counters.updated',
         previousStatus: null, status: after, payload: counters,
-      })
+      }, undefined, countersSeq)
     }
     return events
   }
@@ -173,8 +191,29 @@ export class RealtimeMutationBoundary {
    * emergência, writers futuros). Comparação e emissão acontecem na MESMA
    * transação, sob `FOR UPDATE` da tarefa — o mesmo lock dos fluxos canônicos
    * — portanto reentregas e concorrência com writers legítimos não duplicam
-   * nem publicam valor superado. Retorna o evento publicado ou `null`
-   * (sem divergência / tarefa inexistente).
+   * nem publicam valor superado.
+   *
+   * task-p2-1359/2631 (subtarefa 3): ao re-emitir após evento preso, a fronteira
+   * REANCLA a sequência publicada em vez de acumular:
+   * - linhas NÃO publicadas da tarefa cujo destino foi superado pela re-emissão
+   *   (e do mesmo tipo) viram 'superseded' ANTES do append; um transportador vivo
+   *   com o MESMO destino (pending/failed com next_attempt_at vencido — pronto
+   *   para nova tentativa) é REAPROVEITADO em vez de acumular linha nova;
+   *   pending em backoff ('failed' futuro) é respeitado — o destino já está
+   *   em trânsito e nada é re-emitido;
+   * - drift continua medido contra `realtime_task_status_state.last_status`
+   *   (última escrita CONFIRMADA pelo despachante). Enquanto a linha do destino
+   *   corrente não for entregue, o reconciliador não cria segunda linha nem
+   *   queima attempts contra buraco conhecido — o loop da evidência 1415/1416;
+   * - a sequência da re-emissão é REANCORADA para além de qualquer linha que o
+   *   gate R3 do dispatcher (subtarefa 2) ainda considera bloqueante em
+   *   qualquer distância ('pending'/'dead'). Sem isso, com buracos antigos
+   *   published em seq high, a linha nova (pending) ficaria em seq low e a
+   *   subtração unsigned `per_task_seq - N` do gate estouraria
+   *   ER_DATA_OUT_OF_RANGE, derrubando o ciclo inteiro de entrega.
+   * Eventos canônicos de status também supersede obsoletas da própria tarefa,
+   * mantendo um único transportador vivo por destino.
+   * Retorna o evento publicado ou `null` (sem divergência / tarefa inexistente).
    */
   async publicarSeDivergente(taskId: string | number): Promise<RealtimeOutboxEvent | null> {
     const connection = await this.pool.getConnection()
@@ -197,9 +236,23 @@ export class RealtimeMutationBoundary {
         return null
       }
       const counters = await this.readCounters(connection, identity.id)
-      const events = await this.append(connection, identity.id, published as DerivedTaskStatus | null, {
+      const previousForEvent = published as DerivedTaskStatus | null
+      // Reancoragem ANTES do append (task-p2-1359/2631): o transportador vivo do
+      // destino corrente é reaproveitado; obsoletas presas viram 'superseded'; a
+      // sequência passa a viver além de qualquer bloqueador que o gate R3 do
+      // dispatcher ainda considera vivo. Sem transportador elegível (nenhum vivo,
+      // ou pending em backoff), nenhuma linha nova é criada neste ciclo.
+      const transportador = await this.reancorarSequencia(connection, identity.id, current)
+      if (!transportador) {
+        await connection.rollback()
+        return null
+      }
+      const events = await this.append(connection, identity.id, previousForEvent as DerivedTaskStatus | null, {
         after: current,
         counters,
+        perTaskSeq: transportador.novaSeq,
+        reutilizarEventoId: transportador.reutilizarEventoId,
+        reutilizarPreviousStatus: transportador.previousStatusAtual,
       })
       await connection.commit()
       return events.find(event => event.type === 'task.status.changed') ?? events[0] ?? null
@@ -473,15 +526,51 @@ export class RealtimeMutationBoundary {
     connection: PoolConnection,
     identity: TaskIdentity,
     event: Omit<RealtimeOutboxEvent, 'eventId' | 'perTaskSeq' | 'createdAt'>,
+    reutilizarEventoId?: string,
+    perTaskSeqOverride?: number,
   ): Promise<RealtimeOutboxEvent> {
-    const [sequenceRows] = await connection.query<RowDataPacket[]>(
-      'SELECT COALESCE(MAX(per_task_seq), 0) + 1 AS next_seq FROM realtime_event_outbox WHERE task_id = ? FOR UPDATE',
-      [identity.id],
-    )
-    const perTaskSeq = Number(sequenceRows[0]?.next_seq ?? 1)
-    const eventId = randomUUID()
     const createdAt = new Date().toISOString()
     const payload = { ...event.payload, managedProjectId: Number(identity.projeto_id) }
+    // task-p2-1359/2631 (subtarefa 3): re-emissão da fronteira reaproveita a
+    // linha viva em vez de acumular — a linha passa a Carregar a transição
+    // corrente (mesmo destino já em trânsito: refresh; destino novo: UPDATE
+    // completo com a sequência reancorada por `append`). Linhas published e
+    // non-status nunca são tocadas. attempts NÃO são resetadas quando a linha
+    // em trânsito é atualizada — pertencem às tentativas de entrega dela.
+    if (reutilizarEventoId) {
+      const [rows] = await connection.query<RowDataPacket[]>(
+        `SELECT per_task_seq FROM realtime_event_outbox
+          WHERE event_id = ? AND delivery_status IN ('pending', 'failed') LIMIT 1 FOR UPDATE`,
+        [reutilizarEventoId],
+      )
+      const perTaskSeq = Number(rows[0]?.per_task_seq ?? perTaskSeqOverride ?? 1)
+      await connection.query<ResultSetHeader>(
+        `UPDATE realtime_event_outbox
+            SET previous_status = ?, status = ?, payload = ?, per_task_seq = ?,
+                delivery_status = 'pending', next_attempt_at = NULL, last_error = NULL,
+                created_at = NOW()
+          WHERE event_id = ? AND delivery_status IN ('pending', 'failed')`,
+        [event.previousStatus, event.status, JSON.stringify(payload), perTaskSeq, reutilizarEventoId],
+      )
+      await this.registrarStatusPublicado(connection, identity, event)
+      return { ...event, payload, eventId: reutilizarEventoId, perTaskSeq, createdAt }
+    }
+    let perTaskSeq = perTaskSeqOverride
+    if (perTaskSeq == null) {
+      const [sequenceRows] = await connection.query<RowDataPacket[]>(
+        'SELECT COALESCE(MAX(per_task_seq), 0) + 1 AS next_seq FROM realtime_event_outbox WHERE task_id = ? FOR UPDATE',
+        [identity.id],
+      )
+      perTaskSeq = Number(sequenceRows[0]?.next_seq ?? 1)
+    }
+    const eventId = randomUUID()
+    // Toda emissão canônica de status supersede obsoletas da própria tarefa
+    // ANTES do append: re-emitir/reconciliar nunca deixa buraco defunto
+    // prendendo a sequência nova atrás dele. A chamada é idempotente — quando
+    // `publicarSeDivergente` já reancorou na mesma transação, é no-op.
+    if (identity.id > 0 && event.type === 'task.status.changed') {
+      await this.supersedeObsoletas(connection, identity.id, event.status)
+    }
     await connection.query<ResultSetHeader>(
       `INSERT INTO realtime_event_outbox
        (event_id, task_id, source_task_id, project_id, subtask_id, type, previous_status, status,
@@ -516,6 +605,142 @@ export class RealtimeMutationBoundary {
        ON DUPLICATE KEY UPDATE last_status = VALUES(last_status), updated_at = NOW()`,
       [identity.id, event.status],
     )
+  }
+
+  /**
+   * task-p2-1359/2631 (subtarefa 3): marca como 'superseded' as linhas NÃO
+   * publicadas da tarefa cujo DESTINO (`status`) foi superado pela transição
+   * corrente — apenas entre as que compartilham o MESMO tipo do transportador
+   * re-emitido. Linhas published/superseded nunca são tocadas; eventos de outro
+   * tipo ficam fora (preservam semântica histórica — p.ex. contadores emitidos
+   * por caminhos que não reancoram).
+   *
+   * Efeito no caminho de entrega: sem esta reancoragem, cada ciclo do
+   * reconciliador acrescentava OUTRO pending idêntico ao destino — o loop
+   * infinito de emissão-sem-entrega da evidência 1415/1416 (~35.000 attempts em
+   * ~1h). Com supersede antes do append, só a linha corrente sobrevive.
+   */
+  private async supersedeObsoletas(
+    connection: PoolConnection,
+    taskId: number,
+    destinoCorrente: string | null,
+    tipo: 'task.status.changed' | 'task.counters.updated' = 'task.status.changed',
+  ): Promise<void> {
+    if (taskId <= 0) return
+    await connection.query(
+      `UPDATE realtime_event_outbox o
+          SET o.delivery_status = 'superseded'
+         WHERE o.task_id = ?
+           AND o.type = ?
+           AND o.delivery_status NOT IN ('published', 'superseded')
+           AND (o.status IS NULL OR o.status <> ?)`,
+      [taskId, tipo, destinoCorrente],
+    )
+  }
+
+  /**
+   * task-p2-1359/2631 (subtarefa 3): decide o transportador da transição
+   * CORRENTE antes do append, dentro da MESMA transação sob lock da tarefa:
+   *
+   * 1. `failed` pronto (next_attempt_at vencido/NULL) com o destino corrente →
+   *    RESGATE: a linha própria do incidente (attempts altíssimos, HTTP 429/400
+   *    em loop) é trazida de volta como a transição corrente, reancorada para
+   *    além de qualquer bloqueador vivo.
+   * 2. `pending` com o destino corrente → destino já está em trânsito; não
+   *    re-emite (sem acúmulo de linha, sem attempts queimados). A entrega
+   *    posterior dela confirma o registro.
+   * 3. `failed` em backoff com o destino corrente → idem, aguarda a janela.
+   * 4. Nenhum transportador do destino: obsoletas do mesmo tipo viram
+   *    'superseded' e a nova linha é inserida REANCORADA — `MAX(per_task_seq)`
+   *    entre toda a vida que o gate R3 do dispatcher (subtarefa 2) considera
+   *    bloqueante em qualquer distância ('pending'/'dead') + 1. Assim a
+   *    subtração unsigned `per_task_seq - N` do gate jamais recebe linha nova
+   *    em seq low (causa da regressão ER_DATA_OUT_OF_RANGE do ciclo de entrega
+   *    observado no primeiro run desta subtarefa).
+   *
+   * 'dead' é mantida como bloqueadora (fora da seleção do despachante por
+   * construção — nunca seria entregue de qualquer forma; marcá-la superseded
+   * seria reinterpretar a política de dead da subtarefa 1, fora deste escopo).
+   * Linhas com `status IS NULL` (contadores, eventos antigos) nunca são
+   * escolhidas como transportador de status.
+   */
+  private async reancorarSequencia(
+    connection: PoolConnection,
+    taskId: number,
+    current: DerivedTaskStatus | null,
+  ): Promise<{ reutilizarEventoId?: string; novaSeq: number; previousStatusAtual: string | null } | null> {
+    if (taskId <= 0) {
+      const [seqRows] = await connection.query<RowDataPacket[]>(
+        'SELECT COALESCE(MAX(per_task_seq), 0) + 1 AS next_seq FROM realtime_event_outbox WHERE task_id = ?',
+        [taskId],
+      )
+      return { novaSeq: Number(seqRows[0]?.next_seq ?? 1), previousStatusAtual: null }
+    }
+    const [rows] = await connection.query<Array<RowDataPacket & {
+      event_id: string; delivery_status: string; per_task_seq: number; previous_status: string | null
+    }>>(
+      `SELECT event_id, delivery_status, per_task_seq, previous_status
+         FROM realtime_event_outbox
+        WHERE task_id = ? AND type = 'task.status.changed'
+          AND status = ? AND delivery_status IN ('pending', 'failed', 'dead')
+        ORDER BY per_task_seq ASC
+        FOR UPDATE`,
+      [taskId, current],
+    )
+    // (1) resgate de failed pronto — a linha do incidente volta como corrente.
+    const resgate = rows.find(r =>
+      r.delivery_status === 'failed' && r.event_id !== undefined,
+    )
+    if (resgate) {
+      const ancora = await this.seqAncora(connection, taskId)
+      return { reutilizarEventoId: resgate.event_id, novaSeq: ancora, previousStatusAtual: resgate.previous_status }
+    }
+    const pending = rows.find(r => r.delivery_status === 'pending')
+    if (pending) return null // (2) destino já em trânsito: não acumula linha nem queima attempts
+    const failedBackoff = rows.find(r => r.delivery_status === 'failed')
+    if (failedBackoff) {
+      // (3) 'failed': só há transportador elegível se a janela de backoff do
+      // despachante já venceu (next_attempt_at NULL/atrasado). Em backoff vivo,
+      // o destino está em trânsito e nada é re-emitido neste ciclo.
+      const [frows] = await connection.query<Array<RowDataPacket & { pronto: number }>>(
+        `SELECT COUNT(*) AS pronto FROM realtime_event_outbox
+          WHERE task_id = ? AND type = 'task.status.changed' AND status = ?
+            AND delivery_status = 'failed' AND (next_attempt_at IS NULL OR next_attempt_at <= NOW())`,
+        [taskId, current],
+      )
+      if (Number(frows[0]?.pronto ?? 0) === 0) return null
+      const ancora = await this.seqAncora(connection, taskId)
+      return { reutilizarEventoId: failedBackoff.event_id, novaSeq: ancora, previousStatusAtual: failedBackoff.previous_status }
+    }
+    // (4) nenhum transportador do destino corrente.
+    await this.supersedeObsoletas(connection, taskId, current)
+    const [seqRows] = await connection.query<RowDataPacket[]>(
+      'SELECT COALESCE(MAX(per_task_seq), 0) + 1 AS next_seq FROM realtime_event_outbox WHERE task_id = ?',
+      [taskId],
+    )
+    const maxSeq = Number(seqRows[0]?.next_seq ?? 1) - 1
+    const ancora = await this.seqAncora(connection, taskId)
+    // A ancora só cresce: se houver vivo em seq high (dead/pending de outro
+    // destino), a nova linha vai para além dele; caso contrário é o apêndice
+    // natural da sequência.
+    return { novaSeq: Math.max(maxSeq, ancora - 1) + 1, previousStatusAtual: null }
+  }
+
+  /**
+   * Sequência-alvo para reancoragem: 1 + MAX(per_task_seq) entre as linhas da
+   * tarefa que o gate R3 do dispatcher ainda trata como bloqueadoras a
+   * qualquer distância ('pending', 'dead'). Sem linhas assim, devolve 0
+   * (sentinela: "sem âncora").
+   */
+  private async seqAncora(connection: PoolConnection, taskId: number): Promise<number> {
+    const [rows] = await connection.query<RowDataPacket[]>(
+      `SELECT COALESCE(MAX(per_task_seq), 0) AS max_viva
+         FROM realtime_event_outbox
+        WHERE task_id = ? AND delivery_status IN ('pending', 'dead')`,
+      [taskId],
+    )
+    const maxViva = Number(rows[0]?.max_viva ?? 0)
+    return maxViva > 0 ? maxViva + 1 : 0
   }
 }
 

@@ -47,6 +47,7 @@ import {
   type CrudListParams,
   VIRTUAL_RESOURCE_OPENCLAW_AGENTES,
 } from "./crud.service"
+import { parsearOrderBy } from "./order-by.parser"
 
 @ApiTags("CRUD genérico (config por projeto)")
 @ApiSecurity(SCHEME_JWT)
@@ -62,21 +63,30 @@ export class CrudController {
    * chaves são filtros por coluna, validados no service contra a tabela.
    * `search` é especial: busca textual (OR LIKE) nas colunas de texto —
    * enviada pelo front (entity-client/ProjectContext), aplicada no service.
-   * `orderBy` é opcional: formato "campo:asc,campo:desc" (validado no service).
+   * `orderBy` é opcional: formato "campo:asc,campo:desc"; campo simples
+   * (sem direção) é tolerado como asc. Parse compartilhado em order-by.parser.
    */
   @ApiOperation({
     summary: "Listar registros de um resource do projeto",
     description:
       "Paginação (`page`, `pageSize`), busca textual (`search`), ordenação " +
-      "(`orderBy` = \"campo:asc,campo:desc\") e filtros por coluna: demais chaves " +
-      "da query são validadas no service contra a tabela do schema do projeto.",
+      "(`orderBy` = \"campo:asc,campo:desc\"; campo simples sem direção, ex.: \"id\", é tolerado como campo:asc) " +
+      "e filtros por coluna: demais chaves da query são validadas no service contra a tabela do schema do projeto.",
   })
   @ApiParam({ name: "slug", description: "Slug do projeto (ex.: marketingglobal)." })
   @ApiParam({ name: "resource", description: "Resource do schema do projeto (ex.: briefs, jobs, pecas)." })
   @ApiQuery({ name: "page", required: false, schema: { type: "integer" } })
   @ApiQuery({ name: "pageSize", required: false, schema: { type: "integer" } })
   @ApiQuery({ name: "search", required: false, schema: { type: "string" } })
-  @ApiQuery({ name: "orderBy", required: false, schema: { type: "string" } })
+  @ApiQuery({
+    name: "orderBy",
+    required: false,
+    schema: {
+      type: "string",
+      description:
+        'Ordenação "campo:asc|desc[,v1|v2]" separada por vírgula. Campo simples sem direção (ex.: "id") é interpretado como campo:asc.',
+    },
+  })
   @Get(":slug/:resource")
   listar(
     @CurrentProject() projeto: ProjetoResumo,
@@ -96,35 +106,12 @@ export class CrudController {
       search: search || undefined,
       filters,
     }
-    // Parse orderBy: "campo:asc,campo:desc,campo:asc:v1|v2" → Array<{campo, direction, valuesLast?}>
+    // Parse orderBy via fonte única compartilhada (order-by.parser.ts):
+    // "campo[:asc|desc][:v1|v2]", separando múltiplos campos por vírgula.
+    // Campo simples sem direção é tolerado como campo:asc. Validação de coluna
+    // contra a tabela do projeto continua no CrudService.listar.
     if (orderByRaw) {
-      const items = orderByRaw.split(",").map((item) => {
-        const partes = item.trim().split(":")
-        if (partes.length < 2 || partes.length > 3) {
-          throw new BadRequestException(`orderBy inválido: ${item}`)
-        }
-        const campo = (partes[0] ?? "").trim()
-        const direction = (partes[1] ?? "").toLowerCase()
-        if (!campo) {
-          throw new BadRequestException(`orderBy inválido: campo vazio em "${item}"`)
-        }
-        if (direction !== "asc" && direction !== "desc") {
-          throw new BadRequestException(`direction inválida: ${partes[1]} (use asc ou desc)`)
-        }
-        const result: { campo: string; direction: "asc" | "desc"; valuesLast?: (string | number)[] } = {
-          campo,
-          direction,
-        }
-        if (partes[2]) {
-          const vals = partes[2].split("|").map((v) => v.trim()).filter(Boolean)
-          result.valuesLast = vals.map((v) => {
-            const num = Number(v)
-            return !Number.isNaN(num) && v !== "" ? num : v
-          })
-        }
-        return result
-      })
-      params.orderBy = items
+      params.orderBy = parsearOrderBy(orderByRaw)
     }
     if (resource === VIRTUAL_RESOURCE_OPENCLAW_AGENTES) {
       return this.service.listarVirtual(projeto, resource, params)

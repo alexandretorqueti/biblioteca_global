@@ -330,4 +330,86 @@ describe('DevelopmentSessionRecoveryReconciler', () => {
       'task-p2-905', 1219, 'exec-905', 'development_session_no_progress_limit:3',
     )
   })
+
+  it('re-adota a lease DEV quando sub=running sem lease viva mas sessão ativa está com laneBusy=true', async () => {
+    const noLeaseRow = { ...row, development_lease_alive: 0, subtask_provider: 'vllm' }
+    const { reconciler, repository, events, consumer } = setup(
+      { isComplete: false, laneBusy: true, activity: { repeatedToolCalls: 0, fingerprint: 'fp-1' } },
+      noLeaseRow,
+    )
+    ;(repository as Record<string, unknown>).registerDevelopmentLease = vi.fn().mockResolvedValue(undefined)
+
+    await reconciler.reconcile()
+
+    expect((repository as Record<string, ReturnType<typeof vi.fn>>).registerDevelopmentLease).toHaveBeenCalledWith(
+      expect.objectContaining({
+        executionId: 'exec-905',
+        taskDatabaseId: 905,
+        subtaskId: 1219,
+        model: 'openai/gpt-terra',
+        provider: 'vllm',
+      }),
+    )
+    expect(events.record).toHaveBeenCalledWith(
+      'task-p2-905',
+      'development_lease_readopted',
+      'motor',
+      expect.objectContaining({
+        sessionId: 7,
+        subtaskId: 1219,
+        executionId: 'exec-905',
+        sessionKey: row.session_key,
+        runtimeSessionId: 'runtime-7',
+        reason: 'lane_busy',
+      }),
+    )
+    expect(repository.requeueInterruptedExecution).not.toHaveBeenCalled()
+    expect(consumer.recoverCompletedSession).not.toHaveBeenCalled()
+  })
+
+  it('re-adota a lease DEV quando sub=running sem lease viva mas há nova atividade explícita', async () => {
+    const noLeaseRow = { ...row, development_lease_alive: 0, subtask_provider: 'vllm' }
+    const { reconciler, repository, events } = setup(
+      { isComplete: false, isFailed: false, activity: { repeatedToolCalls: 0, hasNewActivity: true } },
+      noLeaseRow,
+    )
+    ;(repository as Record<string, unknown>).registerDevelopmentLease = vi.fn().mockResolvedValue(undefined)
+
+    await reconciler.reconcile()
+
+    expect((repository as Record<string, ReturnType<typeof vi.fn>>).registerDevelopmentLease).toHaveBeenCalledWith(
+      expect.objectContaining({
+        executionId: 'exec-905',
+        taskDatabaseId: 905,
+        subtaskId: 1219,
+      }),
+    )
+    expect(events.record).toHaveBeenCalledWith(
+      'task-p2-905',
+      'development_lease_readopted',
+      'motor',
+      expect.objectContaining({ reason: 'explicit_new_activity' }),
+    )
+    expect(repository.requeueInterruptedExecution).not.toHaveBeenCalled()
+  })
+
+  it('não re-adota nem reenfileira quando sub=running JÁ possui lease viva (regressão)', async () => {
+    const liveLeaseRow = { ...row, development_lease_alive: 1, subtask_provider: 'vllm' }
+    const { reconciler, repository, events } = setup(
+      { isComplete: false, laneBusy: true, activity: { repeatedToolCalls: 0 } },
+      liveLeaseRow,
+    )
+    ;(repository as Record<string, unknown>).registerDevelopmentLease = vi.fn().mockResolvedValue(undefined)
+
+    await reconciler.reconcile()
+
+    expect((repository as Record<string, ReturnType<typeof vi.fn>>).registerDevelopmentLease).not.toHaveBeenCalled()
+    expect(events.record).not.toHaveBeenCalledWith(
+      'task-p2-905',
+      'development_lease_readopted',
+      'motor',
+      expect.anything(),
+    )
+    expect(repository.requeueInterruptedExecution).not.toHaveBeenCalled()
+  })
 })

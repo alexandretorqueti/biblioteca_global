@@ -514,7 +514,10 @@ function PlanReviewProjetoPanel(): ReactNode {
     setLoadingLista(true); setError(null)
     try {
       const resposta = await api.http.request<{ items?: ProjetoOpcao[] } | ProjetoOpcao[]>(
-        "GET", "/gerenteagentes/projetos_captados", { query: { pageSize: 500 }, auth: "access" })
+        // Teto de paginação da plataforma é 100 (projetos.service.ts / crud.service.ts
+// lançam BadRequestException("Paginação inválida") acima disso) — Dashboard e
+// OperationMap já usam 100. Com 500 a aba Revisão de plano morria com 400.
+"GET", "/gerenteagentes/projetos_captados", { query: { pageSize: 100 }, auth: "access" })
       const lista = Array.isArray(resposta) ? resposta : resposta?.items ?? []
       setProjetos(lista.filter((p) => typeof p?.slug === "string" && p.slug.trim() !== ""))
     } catch (e) { setError(e instanceof Error ? e.message : "Falha ao carregar projetos") }

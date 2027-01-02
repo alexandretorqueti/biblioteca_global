@@ -77,6 +77,33 @@ function chaveDiaAlvo(): string {
   return `${String(n.getFullYear())}-${mm}-${String(dia).padStart(2, "0")}`
 }
 
+/** Dias do MÊS CORRENTE para a massa de chips. No fim do mês, hoje+1..hoje+4
+ * cairiam fora da grade mensal exibida (o padding do mês adjacente tem no
+ * máximo 6 dias), e os chips sumiriam das asserções `dia-<chave>`. Um dia 1..28
+ * do mês corrente é SEMPRE célula da grade. Excluímos hoje (evita duplicar
+ * rótulos de status na mesma célula) e o dia alvo dos testes de reagendar. */
+function diasDaMassa(quantidade: number): number[] {
+  const n = agoraBase()
+  const alvoDia = n.getDate() === 25 ? 26 : 25
+  const candidatos = [4, 8, 12, 16, 20, 24, 28].filter((d) => d !== n.getDate() && d !== alvoDia)
+  return candidatos.slice(0, quantidade)
+}
+
+/** `YYYY-MM-DD` do dia D do mês corrente (chave de célula da grade). */
+function chaveDiaMes(dia: number): string {
+  const n = agoraBase()
+  const mm = String(n.getMonth() + 1).padStart(2, "0")
+  return `${String(n.getFullYear())}-${mm}-${String(dia).padStart(2, "0")}`
+}
+
+/** ISO UTC do dia D do mês corrente às `hora`:00 (mesma convenção de isoDia). */
+function isoDiaMes(dia: number, hora = 19, minuto = 0): string {
+  const n = agoraBase()
+  return new Date(n.getFullYear(), n.getMonth(), dia, hora, minuto, 0, 0).toISOString()
+}
+
+const DIAS_MASSA = diasDaMassa(5)
+
 const CANAIS = [
   { id: 11, tipo: "youtube", nome: "Canal Alpha", janelaPadrao: "19:00" },
   { id: 12, tipo: "instagram", nome: "Canal Beta", janelaPadrao: "sex 18h30" },
@@ -100,12 +127,15 @@ interface PubFake {
 }
 
 function pubsIniciais(): PubFake[] {
+  // pub 7 fica HOJE (célula usada por várias asserções); os demais em dias do
+  // mês corrente (ver diasDaMassa) para nunca caírem fora da grade exibida.
+  const [d1, d2, d3, d4] = DIAS_MASSA
   return [
     { id: 7, pecaId: 1, canalId: 11, agendadoPara: isoDia(0), status: "agendada", urlPublicada: null, shortlink: "https://glb.co/ab12cd" },
-    { id: 8, pecaId: 4, canalId: 11, agendadoPara: isoDia(1), status: "publicada", urlPublicada: "https://youtu.be/xyz789", shortlink: "https://glb/cd34ef" },
-    { id: 9, pecaId: 1, canalId: 12, agendadoPara: isoDia(2), status: "manual_pendente", urlPublicada: null, shortlink: "https://glb/gh56ij" },
-    { id: 10, pecaId: 4, canalId: 12, agendadoPara: isoDia(3), status: "falha_publish", urlPublicada: null, shortlink: "https://glb/kl78mn" },
-    { id: 11, pecaId: 1, canalId: 11, agendadoPara: isoDia(4), status: "cancelada", urlPublicada: null, shortlink: "https://glb/op90qr" },
+    { id: 8, pecaId: 4, canalId: 11, agendadoPara: isoDiaMes(d1), status: "publicada", urlPublicada: "https://youtu.be/xyz789", shortlink: "https://glb/cd34ef" },
+    { id: 9, pecaId: 1, canalId: 12, agendadoPara: isoDiaMes(d2), status: "manual_pendente", urlPublicada: null, shortlink: "https://glb/gh56ij" },
+    { id: 10, pecaId: 4, canalId: 12, agendadoPara: isoDiaMes(d3), status: "falha_publish", urlPublicada: null, shortlink: "https://glb/kl78mn" },
+    { id: 11, pecaId: 1, canalId: 11, agendadoPara: isoDiaMes(d4), status: "cancelada", urlPublicada: null, shortlink: "https://glb/op90qr" },
   ]
 }
 
@@ -222,22 +252,25 @@ function montarBundle(opcoes: OpcoesBundle = {}): PubFake[] {
       const erro = opcoes.lote
       if (erro && erro !== "ok") throw erro
       const body = opts?.body as { canalId: number }
+      // data do lote ancorada em dia do mês corrente (mesma razão da massa:
+      // hoje+6 sairia da grade mensal no fim do mês e o chip não renderizaria)
+      const diaLote = DIAS_MASSA[4]
       const agendadas = [
-        { publicacaoId: 71, pecaId: 1, canalId: body.canalId, agendadoPara: isoDia(6), status: "agendada" as const, shortCode: "lot001" },
-        { publicacaoId: 72, pecaId: 4, canalId: body.canalId, agendadoPara: isoDia(6), status: "agendada" as const, shortCode: "lot002" },
+        { publicacaoId: 71, pecaId: 1, canalId: body.canalId, agendadoPara: isoDiaMes(diaLote), status: "agendada" as const, shortCode: "lot001" },
+        { publicacaoId: 72, pecaId: 4, canalId: body.canalId, agendadoPara: isoDiaMes(diaLote), status: "agendada" as const, shortCode: "lot002" },
       ]
       pubs.push({
         id: 71,
         pecaId: 1,
         canalId: body.canalId,
-        agendadoPara: isoDia(6),
+        agendadoPara: isoDiaMes(diaLote),
         status: "agendada",
         urlPublicada: null,
         shortlink: "https://glb/lot001",
       })
       return {
         canalId: body.canalId,
-        agendadoPara: isoDia(6),
+        agendadoPara: isoDiaMes(diaLote),
         agendadas,
         ignoradas: [9],
         falhas: [{ pecaId: 3, codigo: "peca_nao_aprovada", motivo: "Peça 3 está em fila — só peça aprovada agenda" }],
@@ -285,10 +318,11 @@ it("renderiza o calendário do mês com chips por status nas células dos dias",
   const celulaHoje = screen.getByTestId(`dia-${chaveDia(0)}`)
   expect(within(celulaHoje).getByTestId("publicacao-7")).toBeInTheDocument()
   expect(within(celulaHoje).getByText(/Agendada/)).toBeInTheDocument()
-  expect(within(screen.getByTestId(`dia-${chaveDia(1)}`)).getByText(/Publicada/)).toBeInTheDocument()
-  expect(within(screen.getByTestId(`dia-${chaveDia(2)}`)).getByText(/Manual pendente/)).toBeInTheDocument()
-  expect(within(screen.getByTestId(`dia-${chaveDia(3)}`)).getByText(/Falha de publicação/)).toBeInTheDocument()
-  expect(within(screen.getByTestId(`dia-${chaveDia(4)}`)).getByText(/Cancelada/)).toBeInTheDocument()
+  const [d1, d2, d3, d4] = DIAS_MASSA
+  expect(within(screen.getByTestId(`dia-${chaveDiaMes(d1)}`)).getByText(/Publicada/)).toBeInTheDocument()
+  expect(within(screen.getByTestId(`dia-${chaveDiaMes(d2)}`)).getByText(/Manual pendente/)).toBeInTheDocument()
+  expect(within(screen.getByTestId(`dia-${chaveDiaMes(d3)}`)).getByText(/Falha de publicação/)).toBeInTheDocument()
+  expect(within(screen.getByTestId(`dia-${chaveDiaMes(d4)}`)).getByText(/Cancelada/)).toBeInTheDocument()
 })
 
 it("alterna mês/semana: visão semanal mostra exatamente 7 dias", async () => {

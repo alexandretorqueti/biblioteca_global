@@ -26,6 +26,8 @@
  */
 import { BadRequestException, Injectable, Inject } from "@nestjs/common"
 
+import { parsearItemOrderBy } from "../crud/order-by.parser"
+
 import {
   COLUNAS_DE_ORDEM,
   ORDER_BY_VALUES_LAST_MAX,
@@ -132,50 +134,37 @@ function tipoValido(bruto: unknown): TipoAsset | undefined {
 }
 
 /**
- * Parse de `orderBy` espelhando CrudController (gramática + mensagens) com o
- * whitelist de colunas de `assets` (aceita nome do banco e do schema —
- * `criado_em` e `criadoEm`). Sem orderBy → default `criado_em:desc`.
+ * Parse de `orderBy` com a gramática canônica do parser compartilhado
+ * (`crud/order-by.parser.ts`) + whitelist de colunas de `assets` (aceita nome
+ * do banco e do schema — `criado_em` e `criadoEm`). Sem orderBy → default
+ * `criado_em:desc`. Mensagens de erro idênticas às do parse antigo.
  */
 export function parseOrderByAssets(bruto: unknown): OrdemAssets[] {
   const raw = typeof bruto === "string" ? bruto.trim() : undefined
   if (!raw) {
     return [{ campo: "criado_em", direction: "desc" }]
   }
-  const itens = raw.split(",").map((item) => {
-    const partes = item.trim().split(":")
-    if (partes.length < 2 || partes.length > 3) {
-      throw new BadRequestException(`orderBy inválido: ${item}`)
-    }
-    const campo = (partes[0] ?? "").trim()
-    const direction = (partes[1] ?? "").toLowerCase()
-    if (!campo) {
-      throw new BadRequestException(`orderBy inválido: campo vazio em "${item}"`)
-    }
-    if (direction !== "asc" && direction !== "desc") {
-      throw new BadRequestException(`direction inválida: ${partes[1]} (use asc ou desc)`)
-    }
-    if (!(campo in COLUNAS_DE_ORDEM)) {
-      throw new BadRequestException(`Coluna desconhecida: ${campo}`)
+  return raw.split(",").map((item) => {
+    // Fonte única de sintaxe/mensagens; aqui só somam validações locais:
+    // coluna no whitelist e teto de valuesLast.
+    const base = parsearItemOrderBy(item)
+    if (!(base.campo in COLUNAS_DE_ORDEM)) {
+      throw new BadRequestException(`Coluna desconhecida: ${base.campo}`)
     }
     const ordem: OrdemAssets = {
-      campo: campo as CampoOrdemAssets,
-      direction: direction as "asc" | "desc",
+      campo: base.campo as CampoOrdemAssets,
+      direction: base.direction,
     }
-    if (partes[2]) {
-      const vals = partes[2].split("|").map((v) => v.trim()).filter(Boolean)
-      if (vals.length > ORDER_BY_VALUES_LAST_MAX) {
+    if (base.valuesLast !== undefined) {
+      if (base.valuesLast.length > ORDER_BY_VALUES_LAST_MAX) {
         throw new BadRequestException(
-          `valuesLast de "${campo}" excede o máximo de ${String(ORDER_BY_VALUES_LAST_MAX)} itens`,
+          `valuesLast de "${base.campo}" excede o máximo de ${String(ORDER_BY_VALUES_LAST_MAX)} itens`,
         )
       }
-      ordem.valuesLast = vals.map((v) => {
-        const num = Number(v)
-        return !Number.isNaN(num) && v !== "" ? num : v
-      })
+      ordem.valuesLast = base.valuesLast
     }
     return ordem
   })
-  return itens
 }
 
 /** Chaves não reconhecidas são filtros inválidos (a busca é fechada em facetas). */

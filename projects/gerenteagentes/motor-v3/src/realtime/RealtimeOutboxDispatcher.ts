@@ -3,6 +3,7 @@ import type { Pool, RowDataPacket, ResultSetHeader } from 'mysql2/promise'
 import { deployDiagnosticsEventId, type RealtimeOutboxEvent, type RealtimeEventType } from './RealtimeMutationBoundary.js'
 import type { WorkerActivityResponse } from '../status/WorkerActivity.js'
 import { workerActivitySignature } from '../status/WorkerActivity.js'
+import { DerivedTaskStatusResolver, type SqlQueryable } from '../status/DerivedTaskStatus.js'
 
 /**
  * Diagnóstico de deploy consumido pelo flush periódico (B6). Structural
@@ -17,16 +18,19 @@ export interface DeployDiagnosticsSnapshot {
 
 interface OutboxRow extends RowDataPacket {
   event_id: string
-  task_id: number
+  task_id: number | string
   source_task_id: string | null
-  project_id: number
+  project_id: number | string
   subtask_id: number | null
   type: RealtimeEventType
   previous_status: string | null
   status: string | null
   payload: string | Record<string, unknown>
-  per_task_seq: number
-  attempts: number
+  per_task_seq: number | string
+  /** Attempts persistidos na linha (BIGINT/INT podem chegar como número ou string). */
+  attempts: number | string
+  /** Epoch ms da próxima tentativa permitida; NULL/ausente = sem restrição. CAST SIGNED pode virar string no mysql2. */
+  next_attempt_ms?: number | string | null
   created_at: Date | string
 }
 
@@ -51,6 +55,16 @@ export interface RealtimeOutboxDispatcherConfig {
   transientBackoffMaxMs?: number
   /** Relógio injetável (testes observam o backoff sem timers reais). */
   now?: () => number
+  /** task-p2-1359 (subtarefa 1): teto de tentativas POR LINHA antes de 'dead'. */
+  maxLineAttempts?: number
+  /** task-p2-1359 (subtarefa 2): janela de desordem limitada. */
+  disorderWindowN?: number
+  /**
+   * task-p2-1359/2630: TTL do cache em memória `{taskId → statusCorrente}` usado
+   * pelo supersede por status corrente — evita reconsultar a fonte canônica por
+   * linha dentro da mesma janela (default ~5s).
+   */
+  statusCacheTtlMs?: number
 }
 
 /**
@@ -129,8 +143,22 @@ interface SnapshotPendente {
   signature: string
 }
 
+/**
+ * task-p2-1359/2630: entrada do cache `{taskId → statusCorrente}` com expiração.
+ * `null` = tarefa sem estado derivável conhecido nesta geração do cache.
+ */
+type EntradaStatusCache = { valor: string | null; expiraEmMs: number }
+
 /** Limite do requeue em memória; a garantia real é o outbox persistido. */
 const REQUEUE_MEMORIA_MAX = 500
+
+/** task-p2-1359 (subtarefa 1): teto padrão de tentativas POR LINHA antes de 'dead'. */
+export const MAX_LINE_ATTEMPTS_DEFAULT = 20
+/** task-p2-1359 (subtarefa 2): default da janela de desordem limitada por tarefa. */
+export const DISORDER_WINDOW_N_DEFAULT = 5
+/** task-p2-1359 (subtarefa 2) — órfã desde então; ganho uso em task-p2-1359/2630:
+ * TTL do cache `{taskId → statusCorrente}` usado pelo supersede no dispatcher. */
+export const STATUS_CACHE_TTL_MS_DEFAULT = 5_000
 
 /** Drena eventos depois do commit, sem deixar a indisponibilidade do WS
  * desfazer ou bloquear a mutação que já foi confirmada no banco. */
@@ -156,12 +184,27 @@ export class RealtimeOutboxDispatcher {
   private pendingDiagnosticsInsert: SnapshotPendente | null = null
   private readonly backoffBaseMs: number
   private readonly backoffMaxMs: number
+  /** task-p2-1359 (subtarefa 1): teto de tentativas por linha antes de 'dead'. */
+  private readonly maxLineAttempts: number
+  /** task-p2-1359 (subtarefa 2): tamanho da janela de desordem limitada por tarefa. */
+  private readonly disorderWindowN: number
+  /** task-p2-1359/2630: TTL do cache {taskId → statusCorrente} do supersede (ms). */
+  private readonly statusCacheTtlMs: number
+  /** Cache in-memory do supersede: taskId → status corrente com expiração. */
+  private readonly cacheStatusPublicados = new Map<number, EntradaStatusCache>()
   private readonly now: () => number
 
   constructor(private readonly pool: Pool, private readonly config: RealtimeOutboxDispatcherConfig = {}) {
     this.fetchImpl = config.fetchImpl ?? fetch
     this.backoffBaseMs = Math.max(0, config.transientBackoffBaseMs ?? 1_000)
     this.backoffMaxMs = Math.max(this.backoffBaseMs, config.transientBackoffMaxMs ?? 30_000)
+    // Backoff POR LINHA reutiliza transientBackoffBase/Max como base semântica:
+    // mesmo atraso inicial e mesmo teto do backoff transitório de ciclo.
+    this.maxLineAttempts = Math.max(1, Math.floor(config.maxLineAttempts ?? MAX_LINE_ATTEMPTS_DEFAULT))
+    // task-p2-1359 (subtarefa 2): janela de desordem limitada por tarefa (default N=5).
+    this.disorderWindowN = Math.max(0, Math.floor(config.disorderWindowN ?? DISORDER_WINDOW_N_DEFAULT))
+    // task-p2-1359/2630: TTL do cache do último status publicado por tarefa (ms).
+    this.statusCacheTtlMs = Math.max(0, config.statusCacheTtlMs ?? STATUS_CACHE_TTL_MS_DEFAULT)
     this.now = config.now ?? (() => Date.now())
   }
 
@@ -199,20 +242,52 @@ export class RealtimeOutboxDispatcher {
       if (!diagnostics.ok) return this.registrarFalhaTransitoriaDeCiclo(diagnostics.error)
 
       let rows: OutboxRow[]
+      // task-p2-1359/2630: supersede por status corrente ANTES da seleção — marca
+      // como obsoletas as linhas pendentes cujo destino já foi superado pela fonte
+      // canônica, liberando o backlog antes de decidir quem publica neste ciclo.
+      await this.supersederPorStatusCorrente()
+      // task-p2-1359 (subtarefa 2) + task-p2-1359/2630: janela de desordem limitada
+      // por tarefa. O gate estrito anterior bloqueava qualquer sucessor enquanto
+      // houvesse uma linha anterior não-'published'. Agora um antecessor só bloqueia se:
+      //   - estiver dentro da própria janela de N sequências; OU
+      //   - for 'pending' em QUALQUER distância (buraco real que ainda pode ser entregue);
+      //   - for 'dead' DENTRO da janela (política do teto 2629 preservada: dead nunca
+      //     volta a publicar, mas na janela ele ainda conta como ordem parcial); OU
+      //   - for 'failed' DENTRO do seu backoff atual (pode voltar em breve).
+      // Antecessores 'dead'/'failed' além da janela são pulados — o salto é registrado
+      // em log estruturado (um por ciclo/tarefa).
+      //
+      // Correção task-p2-1359/2630: antes, `earlier.delivery_status IN ('pending','dead')`
+      // tornava QUALQUER antecessor 'dead' bloqueador a qualquer distância. Como linhas
+      // 'dead' nunca mais são selecionadas nem resolvidas pelo dispatcher, toda linha que
+      // atingia maxLineAttempts criava deadlock head-of-line permanente para todos os
+      // eventos subsequentes da tarefa (evidência: tarefa 1409 id=199067 dead em seq 1
+      // travando seq 2..24; 759/760 pendings do projeto 640). Agora 'dead' bloqueia apenas
+      // dentro da janela de desordem N; fora dela não bloqueia mais.
+      const agoraMs = this.now()
       try {
         [rows] = await this.pool.query<OutboxRow[]>(
           `SELECT o.event_id, o.task_id, o.source_task_id, o.project_id, o.subtask_id, o.type,
-                  o.previous_status, o.status, o.payload, o.per_task_seq, o.attempts, o.created_at
+                  o.previous_status, o.status, o.payload, o.per_task_seq, o.attempts,
+                  CAST(UNIX_TIMESTAMP(o.next_attempt_at) * 1000 AS SIGNED) AS next_attempt_ms, o.created_at
              FROM realtime_event_outbox o
             WHERE o.delivery_status IN ('pending', 'failed')
+              AND (o.next_attempt_at IS NULL OR o.next_attempt_at <= NOW())
               AND (o.task_id = 0 OR NOT EXISTS (
                 SELECT 1 FROM realtime_event_outbox earlier
                  WHERE earlier.task_id = o.task_id
                    AND earlier.per_task_seq < o.per_task_seq
-                   AND earlier.delivery_status <> 'published'
+                   AND earlier.delivery_status NOT IN ('published', 'superseded')
+                   AND (
+                     earlier.per_task_seq > CAST(o.per_task_seq AS SIGNED) - ?
+                     OR earlier.delivery_status IN ('pending')
+                     OR (earlier.delivery_status IN ('dead') AND earlier.per_task_seq > CAST(o.per_task_seq AS SIGNED) - ?)
+                     OR (earlier.delivery_status IN ('failed') AND earlier.next_attempt_at > NOW())
+                   )
               ))
             ORDER BY o.task_id ASC, o.per_task_seq ASC
             LIMIT 100`,
+          [this.disorderWindowN, this.disorderWindowN],
         )
       } catch (error) {
         // O requeue em memória permanece intacto para o próximo ciclo.
@@ -220,6 +295,8 @@ export class RealtimeOutboxDispatcher {
       }
 
       const fila = this.tomarFilaDoCiclo(rows)
+      // Registra em log estruturado as linhas destravadas pela janela de desordem.
+      this.registrarSaltosDeJanela(fila)
       let algumaLinhaFalhou = false
       for (let i = 0; i < fila.length; i++) {
         const resultado = await this.publishRow(fila[i]!)
@@ -379,20 +456,43 @@ export class RealtimeOutboxDispatcher {
     }
   }
 
-  /** Consome o requeue do ciclo anterior (primeiro) mesclado ao SELECT, com dedupe por event_id. */
+  /** Epoch ms da próxima tentativa permitida para a linha; null/ausente = sem restrição. */
+  private proximaTentativaPermitidaEmMs(row: OutboxRow): number | null {
+    const bruto = row.next_attempt_ms as unknown // mysql2 pode devolver BIGINT como string numérica
+    if (bruto == null || bruto === '') return null
+    if (typeof bruto === 'number') return Number.isFinite(bruto) ? bruto : null
+    const comoNumero = Number(bruto)
+    if (Number.isFinite(comoNumero)) return comoNumero
+    const ms = new Date(String(bruto)).getTime()
+    return Number.isNaN(ms) ? null : ms
+  }
+
+  /** task-p2-1359 (subtarefa 1): backoff exponencial POR LINHA com teto reutilizando transientBackoffBase/Max como base semântica. */
+  private atrasoProximaTentativaPorLinha(attemptsAposFalha: number): number {
+    // attemptsAposFalha >= 1 → primeiro retry após max(1, floor(log2(n))) passos de base, teto em max.
+    const passos = Math.max(0, Math.floor(Math.log2(Math.max(1, attemptsAposFalha))))
+    return Math.min(this.backoffBaseMs * (2 ** passos), this.backoffMaxMs)
+  }
+
+  /** Consome o requeue do ciclo anterior (primeiro) mesclado ao SELECT, com dedupe por event_id. Filtro defensivo por next_attempt_ms no futuro. */
   private tomarFilaDoCiclo(rows: OutboxRow[]): OutboxRow[] {
     const vistos = new Set<string>()
     const fila: OutboxRow[] = []
     for (const row of [...this.requeueRows.values(), ...rows]) {
       if (vistos.has(row.event_id)) continue
       vistos.add(row.event_id)
+      const permitidoEm = this.proximaTentativaPermitidaEmMs(row)
+      if (permitidoEm != null && permitidoEm > this.now()) continue // backoff por linha ainda não venceu
       fila.push(row)
     }
     this.requeueRows.clear()
     return fila
   }
 
+  /** task-p2-1359 (subtarefa 1): requeue em memória só quando a linha já pode ser re-selecionada. */
   private enfileirarNovamente(row: OutboxRow): void {
+    const permitidoEm = this.proximaTentativaPermitidaEmMs(row)
+    if (permitidoEm != null && permitidoEm > this.now()) return // ainda em backoff por linha; o outbox persistido é a garantia durável
     if (this.requeueRows.size >= REQUEUE_MEMORIA_MAX) {
       const maisAntigo = this.requeueRows.keys().next().value
       if (maisAntigo !== undefined) this.requeueRows.delete(maisAntigo)
@@ -442,14 +542,26 @@ export class RealtimeOutboxDispatcher {
     }
   }
 
-  /** Marca a linha como 'failed' no outbox; se o banco estiver caído, devolve
-   * 'banco' para o flush abortar o ciclo com backoff e requeue. */
+  /** task-p2-1359 (subtarefa 1): marca a linha como 'failed' persistindo attempts+1 e next_attempt_at com backoff exponencial por linha; ao atingir maxLineAttempts vira 'dead' (fora da seleção do despachante). Se o banco estiver caído, devolve 'banco' para o flush abortar o ciclo com backoff e requeue. */
   private async marcarLinhaComoFailed(row: OutboxRow, mensagem: string): Promise<ResultadoPublicacao> {
+    // task-p2-1359 (subtarefa 1): attempts+1 persistido explicitamente; ao atingir maxLineAttempts a linha vira 'dead' com last_error e sai da seleção do despachante.
+    const tentativasAposFalha = Number(row.attempts ?? 0) + 1
+    const esgotada = tentativasAposFalha >= this.maxLineAttempts
     try {
-      await this.pool.query(
-        `UPDATE realtime_event_outbox SET delivery_status = 'failed', attempts = attempts + 1, last_error = ? WHERE event_id = ?`,
-        [mensagem, row.event_id],
-      )
+      if (esgotada) {
+        await this.pool.query(
+          `UPDATE realtime_event_outbox SET delivery_status = 'dead', attempts = ?, last_error = ? WHERE event_id = ?`,
+          [tentativasAposFalha, mensagem, row.event_id],
+        )
+      } else {
+        // Backoff POR LINHA reutiliza transientBackoffBase/MaxMs como base semântica.
+        const atrasoMs = this.atrasoProximaTentativaPorLinha(tentativasAposFalha)
+        const proximaEmSegundos = Math.floor((this.now() + atrasoMs) / 1000)
+        await this.pool.query(
+          `UPDATE realtime_event_outbox SET delivery_status = 'failed', attempts = ?, next_attempt_at = FROM_UNIXTIME(?), last_error = ? WHERE event_id = ?`,
+          [tentativasAposFalha, proximaEmSegundos, mensagem, row.event_id],
+        )
+      }
     } catch (dbError) {
       return { ok: false, motivo: 'banco', error: dbError, transitorio: isErroTransitorioDeBanco(dbError) }
     }
@@ -469,6 +581,7 @@ export class RealtimeOutboxDispatcher {
    * abortar o ciclo com backoff e requeue — sem rejeição para o chamador.
    */
   private async publishRow(row: OutboxRow): Promise<ResultadoPublicacao> {
+
     let event: RealtimeOutboxEvent
     try {
       event = {
@@ -533,5 +646,159 @@ export class RealtimeOutboxDispatcher {
     this.consecutiveFailures = 0
     this.alertEmitted = false
     return { ok: true }
+  }
+
+  /**
+   * task-p2-1359 (subtarefa 2): registra em log estruturado os antecessores
+   * 'failed' além do backoff E da janela que destravam a fila de uma tarefa
+   * (o "salto" que a nova cláusula NOT EXISTS permite). Decisão puramente em
+   * memória sobre a própria fila do ciclo — zero queries extras. Um registro
+   * por tarefa com salto, no máximo um por ciclo.
+   */
+  private registrarSaltosDeJanela(fila: OutboxRow[]): void {
+    if (!fila.length || this.disorderWindowN <= 0) return
+    const tarefasComSalto = new Set<number>()
+    for (const row of fila) {
+      const taskId = Number(row.task_id)
+      if (!Number.isFinite(taskId) || taskId <= 0 || tarefasComSalto.has(taskId)) continue
+      const seqAtual = Number(row.per_task_seq)
+      let saltou = false
+      for (const anterior of fila) {
+        if (anterior === row) continue
+        if (Number(anterior.task_id) !== taskId) continue
+        const seqAnterior = Number(anterior.per_task_seq)
+        // Antecessor na mesma fila já é evidência de que linhas bloqueantes foram puladas.
+        if (seqAnterior < seqAtual && seqAnterior <= seqAtual - this.disorderWindowN - 1) { saltou = true; break }
+      }
+      if (!saltou) continue
+      console.error(JSON.stringify({
+        event: 'realtime_outbox_janela_desordem_salto',
+        taskId,
+        linhaDestravada: row.event_id,
+        perTaskSeq: seqAtual,
+        disorderWindowN: this.disorderWindowN,
+      }))
+      tarefasComSalto.add(taskId)
+    }
+  }
+
+  /**
+   * task-p2-1359/2630 (subtarefa 1): supersede por status corrente sobre o backlog.
+   *
+   * Espelha `supersedeObsoletas` da fronteira (RealtimeMutationBoundary), mas age
+   * sobre as linhas JÁ persistidas no outbox — algo que a fronteira nunca alcança
+   * porque só dispara em re-emissão. Para cada tarefa com linhas não-publicadas de
+   * tipo `task.status.changed`, deriva o status corrente pela MESMA fonte usada
+   * por RealtimeMutationBoundary/RealtimeStatusDriftReconciler (`tarefas` via
+   * DerivedTaskStatusResolver + `last_status` de realtime_task_status_state, sob
+   * lock FOR UPDATE) e marca como 'superseded' toda linha cujo destino difere do
+   * estado corrente.
+   *
+   * Garantias:
+   * - Linhas 'dead', 'published' e 'superseded' NUNCA são tocadas — a política do
+   *   teto de tentativas da subtarefa 2629 permanece intacta ('dead' é terminal).
+   * - O UPDATE exclui explicitamente esses três estados na própria cláusula WHERE,
+   *   espelhando o NOT IN ('published','superseded') da fronteira acrescido de 'dead'.
+   * - Cache in-memory {taskId → statusCorrente} com TTL (default ~5s) evita uma
+   *   consulta por linha dentro da mesma janela; TTL=0 desativa o cache.
+   * - Erro de banco NÃO derruba o flush: logado e ignorado (o próximo ciclo tenta;
+   *   supersede é otimização de backlog, não caminho crítico de publicação).
+   */
+  private async supersederPorStatusCorrente(): Promise<void> {
+    try {
+      const connection = await this.pool.getConnection()
+      if (!connection) return
+      let locked = false
+      try {
+        await connection.beginTransaction()
+        // Lock global barato para instâncias paralelas (blue/green): só uma faz o sweep.
+        const [lockRows] = await connection.query<Array<RowDataPacket & { acquired: number }>>(
+          'SELECT GET_LOCK(?, 0) AS acquired', ['gerenteagentes_realtime_outbox_supersede'],
+        )
+        locked = Number(lockRows[0]?.acquired ?? 0) === 1
+        if (!locked) { await connection.rollback(); return }
+
+        // Tarefas com linhas task.status.changed ainda não publicadas/supersedas/dead.
+        const [tarefasRows] = await connection.query<Array<RowDataPacket & { id: number | string; external_id: string | null }>>(
+          `SELECT DISTINCT o.task_id AS id, t.external_id
+             FROM realtime_event_outbox o
+             JOIN tarefas t ON t.id = o.task_id
+            WHERE o.type = 'task.status.changed'
+              AND o.delivery_status IN ('pending', 'failed')`,
+        )
+
+        for (const tarefa of tarefasRows) {
+          const taskId = Number(tarefa.id)
+          if (!Number.isFinite(taskId) || taskId <= 0) continue
+          let statusCorrente: string | null
+          try {
+            statusCorrente = await this.resolverStatusCorrente(connection, taskId, tarefa.external_id)
+          } catch {
+            // Falha na derivação desta tarefa: pula sem derrubar o sweep das demais.
+            continue
+          }
+          if (statusCorrente == null) continue // sem estado derivável → nada a superseder com segurança.
+
+          const marcado = await connection.query(
+            `UPDATE realtime_event_outbox o
+                SET o.delivery_status = 'superseded'
+              WHERE o.task_id = ?
+                AND o.type = 'task.status.changed'
+                AND o.delivery_status NOT IN ('published', 'superseded', 'dead')
+                AND o.status IS NOT NULL
+                AND o.status <> ?`,
+            [taskId, statusCorrente],
+          )
+          const affectedRows = Array.isArray(marcado) && marcado[0] && typeof marcado[0] === 'object' && 'affectedRows' in (marcado[0] as object)
+            ? Number((marcado[0] as { affectedRows?: number }).affectedRows ?? 0)
+            : 0
+          if (affectedRows > 0) {
+            console.error(JSON.stringify({
+              event: 'realtime_outbox_supersede_aplicado',
+              taskId,
+              statusCorrente,
+              linhasMarcadas: affectedRows,
+            }))
+          }
+        }
+        await connection.commit()
+      } finally {
+        try { if (locked) await connection.query('SELECT RELEASE_LOCK(?)', ['gerenteagentes_realtime_outbox_supersede']) } catch { /* lock será liberada no disconnect */ }
+        connection.release()
+      }
+    } catch (error) {
+      // Supersede é best-effort sobre backlog; nunca derruba o ciclo de publicação.
+      console.error(JSON.stringify({ event: 'realtime_outbox_supersede_falhou', mensagem: error instanceof Error ? error.message : String(error) }))
+    }
+  }
+
+  /**
+   * task-p2-1359/2630: resolve o status corrente da tarefa pela fonte canônica
+   * (DerivedTaskStatusResolver sobre `tarefas` + subtarefas/fatos), com cache em
+   * memória TTL. A resolução usa a MESMA consulta do Boundary/DriftReconciler —
+   * nenhuma lógica de derivação própria aqui.
+   */
+  private async resolverStatusCorrente(
+    queryable: SqlQueryable,
+    taskId: number,
+    externalId: string | null,
+  ): Promise<string | null> {
+    const agora = this.now()
+    const entrada = this.cacheStatusPublicados.get(taskId)
+    if (entrada && entrada.expiraEmMs > agora) return entrada.valor
+
+    // Mesma chave usada pelo DerivedTaskStatusResolver.resolve(): external_id quando
+    // disponível, senão id como CHAR — espelha lockTask/publicarSeDivergente do Boundary.
+    const chave = externalId ?? String(taskId)
+    let valor: string | null = null
+    try {
+      valor = await new DerivedTaskStatusResolver(queryable).resolve(chave)
+    } catch {
+      valor = null
+    }
+    if (this.statusCacheTtlMs > 0) {
+      this.cacheStatusPublicados.set(taskId, { valor, expiraEmMs: agora + this.statusCacheTtlMs })
+    }
+    return valor
   }
 }

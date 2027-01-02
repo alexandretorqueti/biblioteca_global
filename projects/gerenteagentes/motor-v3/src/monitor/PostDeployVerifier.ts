@@ -9,6 +9,7 @@ import type { WorkerLauncher, WorkerResult } from '../worker-launcher/WorkerLaun
 import type { TaskEventSink } from '../coordinator/TaskEventRecorder.js'
 import type { ConsoleHumanNotifier, MonitorHumanNotifier } from './HumanNotifier.js'
 import { PostDeployPromptResolver } from './PostDeployPromptResolver.js'
+import { postdeployWatchdogCorrelationAnchor, type WatchdogDecision } from './PostDeploySessionWatchdog.js'
 import { parsePostDeployVerdict, type PostDeployVerdict, type PostDeployFinding } from './PostDeployVerdictParser.js'
 import {
   classificarAlvoEfetivo,
@@ -24,11 +25,24 @@ import type { OperationLogger, OperationOutcome, OperationPhase } from '../comma
 import type { AnalystConsole } from '../analysis/ConsoleAnalystRunner.js'
 import type { PostDeploySessionTarget } from '../shared/postDeploySessionProbe.js'
 import { isSessionNotFoundError } from '../shared/consoleTransientErrors.js'
+import { resolvePostDeployGate } from '../shared/motorIdlePredicate.js'
+
+/**
+ * deploy_kind do projeto — espelha o ENUM de projeto_motor_config.deploy_kind
+ * (migration 0104_standalone_project_layout.sql) e os tipos inline usados em
+ * DeployTaskContext/DeployRepository ('blue-green-api' | 'script' |
+ * 'container-rebuild' | 'manual'). O export permite aos testes unitários
+ * fixar a mesma fonte sem duplicar literais.
+ */
+export type PostDeployKind = 'blue-green-api' | 'script' | 'container-rebuild' | 'manual'
+
+/** Espelho runtime do ENUM (usado pelo resolver para validar o valor lido). */
+const POST_DEPLOY_KINDS: readonly string[] = ['blue-green-api', 'script', 'container-rebuild', 'manual']
+import { createPostDeploySessionProbe, type PostDeploySessionProbeResult, type PostDeploySessionProbeStatus } from '../shared/postDeploySessionProbe.js'
 import {
-  isMotorIdleQuery as motorIdlePredicateIsMotorIdleQuery,
-  postDeployRequiresIdleQuery as sharedPostDeployRequiresIdleQuery,
-} from '../shared/motorIdlePredicate.js'
-import { createPostDeploySessionProbe, type PostDeploySessionProbeResult } from '../shared/postDeploySessionProbe.js'
+  findPostDeploySessionsByCommit,
+  decidePostDeployCommitSessionAction,
+} from '../shared/postDeployCommitSessionLookup.js'
 import { classifyFailureSignature, computeLaneFullDeferBase, computeLaneFullDeferSignature, isBudgetFailureSignature, failureSignatureLabel, isDatabaseFailureError } from '../shared/failureSignature.js'
 import { parseWallVerdictSignature, WALL_LIMBO_PENDING_WHERE_SQL, WALL_SIGNATURE_FROM_VERDICT_SQL, isWallPhysicalSignature } from '../shared/postDeployWallRetry.js'
 import { truncateIdUtf8, truncateResultadoUtf8, RESULTADO_MAX_BYTES } from '../shared/utf8Truncate.js'
@@ -37,6 +51,108 @@ import {
   resolveLocalMissionBudgetFloorMs,
   resolveLocalMissionBudgetMs,
 } from '../shared/localMissionBudget.js'
+import { normalizeModelName } from '../shared/modelNameNormalizer.js'
+
+// ─── Hardening pós-deploy (task-p2-1385, subtarefa 5 — incidente batch deploy-9de38e59) ───
+// Helpers PUROS (exportados para teste) derivados da causa-raiz confirmada:
+// (1) sonda com agente errado + 404 = morte falsa; (2) parede sentenciada sem
+// esperar a sessão provar que não está viva E evoluindo; (3) retry de parede
+// concorrente com sessão viva; (4) 125B CPU com orçamento abaixo do necessário.
+
+/**
+ * true quando o modelo pertence à família 125B em CPU (llama.cpp 125b-a6b,
+ * ex.: `llama-cpu-125b/qwen3.8-flash-next`) — execução naturalmente lenta,
+ * exige orçamento mínimo próprio (requisito Alexandre 29/12/2026).
+ */
+export function isSlowCpuMonitorModel(model: unknown): boolean {
+  const raw = String(model ?? '')
+  if (!raw) return false
+  const lower = raw.toLowerCase()
+  if (lower.includes('llama-cpu-125b') || lower.includes('125b-a6b')) return true
+  // Fonte canônica de famílias: modelNameNormalizer (qwen3.8-flash-next = 125b-a6b).
+  return normalizeModelName(raw) === 'qwen3.8-flash-next'
+}
+
+/**
+ * Piso de orçamento da verificação pós-deploy quando a cadeia inclui 125B:
+ * default 3h (10_800_000ms), sobrescrevível via MOTOR_POSTDEPLOY_TIMEOUT_SLOW_FLOOR_MS
+ * ('0' desliga o piso). Retorno 0 quando nenhum modelo da cadeia é 125B.
+ */
+export function resolveSlowModelFloorMs(models: readonly unknown[], env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.MOTOR_POSTDEPLOY_TIMEOUT_SLOW_FLOOR_MS
+  let floor = 10_800_000 // 3h — requisito 29/12/2026 (incidente deploy-9de38e59).
+  if (raw !== undefined && String(raw).trim() !== '') {
+    const parsed = Number(raw)
+    if (Number.isFinite(parsed) && parsed >= 0) floor = Math.trunc(parsed)
+  }
+  if (floor <= 0) return 0
+  return (Array.isArray(models) ? models : []).some(isSlowCpuMonitorModel) ? floor : 0
+}
+
+/** Desfecho da espera ativa pré-parede (ver waitForSessionEvolution). */
+export type SessionEvolutionWaitOutcome =
+  | 'no_session'      // sem sessionKey — nada a esperar
+  | 'evolving'        // sessão viva COM progresso (fingerprint mudou) — parede retida
+  | 'alive_stagnant'  // sessão viva mas sem sinal novo dentro da janela — parede retida (R1: ambiguidade jamais mata)
+  | 'done'            // sessão terminal COM resposta — resgatar veredito, parede retida
+  | 'dead'            // morte confirmada — parede pode ser sentenciada
+  | 'unknown'         // sem evidência na janela — parede pode ser sentenciada (comportamento histórico)
+
+export interface WaitForSessionEvolutionOptions {
+  /** Sonda injetada (mesma assinatura de uso do verifier); retorna null quando indisponível. */
+  probe: (sessionKey: string, agentId: string) => Promise<PostDeploySessionProbeResult | null>
+  /** Intervalo entre sondas; default 60_000ms. */
+  pollMs?: number
+  /** Janela total da espera; default 300_000ms (5min). */
+  maxWaitMs?: number
+  now?: () => number
+  sleep?: (ms: number) => Promise<void>
+}
+
+/**
+ * Espera ATIVA de "viva e evoluindo" antes de sentenciar parede física
+ * (task-p2-1385 subtarefa 5, requisito 2). Sondagem periódica da sessão do
+ * monitor: fingerprint do describe mudou entre sondas ⇒ progresso real
+ * (`evolving`); terminal com resposta ⇒ `done`; 404/terminal sem resposta ⇒
+ * `dead`; viva sem sinal novo até o fim da janela ⇒ `alive_stagnant`. Pura e
+ * determinística por injeção (probe/now/sleep) — testável sem Gateway.
+ */
+export async function waitForSessionEvolution(
+  sessionKey: string,
+  agentId: string,
+  options: WaitForSessionEvolutionOptions,
+): Promise<{ outcome: SessionEvolutionWaitOutcome; last: PostDeploySessionProbeResult | null }> {
+  const key = String(sessionKey ?? '').trim()
+  if (!key) return { outcome: 'no_session', last: null }
+  const pollMs = Math.max(1_000, Math.trunc(options.pollMs ?? 60_000))
+  const maxWaitMs = Math.max(pollMs, Math.trunc(options.maxWaitMs ?? 300_000))
+  const now = options.now ?? (() => Date.now())
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)))
+  const startedAt = now()
+  let lastFingerprint: string | null = null
+  let sawAlive = false
+  let last: PostDeploySessionProbeResult | null
+  for (;;) {
+    try {
+      last = await options.probe(key, agentId)
+    } catch {
+      last = null // erro extremo de sonda — segue a janela; ausência de evidência não mata
+    }
+    const status = last?.status
+    if (status === 'dead') return { outcome: 'dead', last }
+    if (status === 'done') return { outcome: 'done', last }
+    if (status === 'alive') {
+      sawAlive = true
+      const fp = typeof last?.activityFingerprint === 'string' && last.activityFingerprint.length > 0 ? last.activityFingerprint : null
+      if (fp !== null && lastFingerprint !== null && fp !== lastFingerprint) return { outcome: 'evolving', last }
+      if (fp !== null) lastFingerprint = fp
+    }
+    if (now() - startedAt >= maxWaitMs) {
+      return { outcome: sawAlive ? 'alive_stagnant' : 'unknown', last }
+    }
+    await sleep(Math.min(pollMs, maxWaitMs - (now() - startedAt)))
+  }
+}
 
 /**
  * Nome da fila DEDICADA do pós-deploy (tarefa monitor-posdeploy-leitura,
@@ -150,6 +266,18 @@ export function resolvePostDeployLaneRetryDelayMs(env: NodeJS.ProcessEnv = proce
   return readPositiveEnvNumber(env[POSTDEPLOY_LANE_RETRY_DELAY_ENV], 30_000)
 }
 
+/**
+ * Teto (ms) do backoff exponencial da reemissão lane-full (subtarefa 1 —
+ * posdeploy-lane-full-backoff-1): default 900s = 15min. Env ausente/inválido
+ * cai no default, mesma semântica de `resolvePostDeployLaneRetryDelayMs`.
+ */
+export const POSTDEPLOY_LANE_RETRY_MAX_DELAY_ENV = 'MOTOR_POSTDEPLOY_LANE_RETRY_MAX_MS'
+export const POSTDEPLOY_LANE_RETRY_MAX_DELAY_DEFAULT_MS = 900_000
+
+export function resolvePostDeployLaneRetryMaxDelayMs(env: NodeJS.ProcessEnv = process.env): number {
+  return readPositiveEnvNumber(env[POSTDEPLOY_LANE_RETRY_MAX_DELAY_ENV], POSTDEPLOY_LANE_RETRY_MAX_DELAY_DEFAULT_MS)
+}
+
 export const POSTDEPLOY_SCAN_WINDOW_HOURS_ENV = 'MOTOR_POSTDEPLOY_SCAN_WINDOW_HOURS'
 /** Janela padrão de varredura pós-deploy: 336h = 14 dias. */
 export const POSTDEPLOY_SCAN_WINDOW_HOURS_DEFAULT = 336
@@ -209,6 +337,18 @@ export const MOTOR_OUTBOX_ID_MAX_BYTES = 200
 export const LANE_FULL_PREFIX = 'lane-full-'
 
 /**
+ * Token de transição emitido quando o backoff lane-full colide com o teto
+ * (subtarefa 3 — posdeploy-lane-full-backoff-1). Entra em `extraTokens` do
+ * próprio `reemitLaneFull` NA PRIMEIRA reemissão exausta do ciclo (transição
+ * não-exausto → exausto), forçando chave `-d` própria, uma linha de auditoria
+ * com `transition: 'lane_stuck'` e o evento canônico `postdeploy_lane_stuck`
+ * na tarefa do batch. Reemissões seguintes do mesmo ciclo mantêm o token na
+ * assinatura (cauda `-d` estável, rearm da mesma linha) SEM repetir
+ * log/evento.
+ */
+const LANE_STUCK_TRANSITION_TOKEN = 'lane_stuck'
+
+/**
  * Estado visível do ciclo de reemissão lane-full (subtarefa 5 — tarefa
  * posdeploy-lane-full-backoff-1): material da assinatura determinística `d<8>`
  * embutida na CHAVE LÓGICA do adiamento (`lane-full-i<identidade>-d<estado>`).
@@ -216,8 +356,12 @@ export const LANE_FULL_PREFIX = 'lane-full-'
  * e uma NOVA linha é gravada; quando não muda, a MESMA linha é rearmada
  * (ON DUPLICATE KEY) no motor_outbox em vez de acumular linhas redundantes.
  *
- * O contador de adiamentos NÃO entra na chave: vive em `motor_outbox.defer_count`
- * (coluna da 0094, incrementada pelo rearm). O que muda a chave são apenas
+ * O contador de adiamentos NÃO entra na chave: vive em AMBOS — `motor_outbox.defer_count`
+ * (coluna da 0094, incrementada pelo rearm — chave lógica da reemissão) e
+ * `motor_postdeploy_verifications.lane_defer_count`/`lane_last_defer_at`
+ * (colunas da migration 0143, gravadas por `reemitLaneFull` a cada ciclo e lidas
+ * como âncora determinística de fallback quando a linha do outbox não existe).
+ * O que muda a chave são apenas
  * transições reais de conteúdo, passadas via extraTokens pelos chamadores
  * (ex.: 'lane_stuck' na exaustão do backoff — subtarefa de adiamento com teto).
  */
@@ -304,6 +448,38 @@ export function isLaneFullVisibleStep(step: number): boolean {
 /** Nível de backoff do contador de adiamentos: floor(log2(step)); 0 no primeiro. */
 export function laneFullBackoffLevel(step: number): number {
   return step >= 1 ? 31 - Math.clz32(step) : 0
+}
+
+/**
+ * Teto EFETIVO do backoff: `capMs < baseMs` é normalizado para `baseMs` — o
+ * delay nunca pode ficar abaixo da base (função interna compartilhada por
+ * `laneFullDelayMs` e `laneFullExhausted` para os dois enxergarem o mesmo teto).
+ */
+function laneFullEffectiveCapMs(baseMs: number, capMs: number): number {
+  const base = Number.isFinite(baseMs) && baseMs > 0 ? baseMs : 0
+  return Number.isFinite(capMs) && capMs > base ? capMs : base
+}
+
+/**
+ * Delay (ms) do adiamento lane-full no passo `step`: base·2^nível limitado ao
+ * teto (subtarefa 1 — posdeploy-lane-full-backoff-1). Pura: não lê env nem
+ * relógio. Com base 30s e teto 15min: step 1 → 30s; 2-3 → 60s; 4-7 → 120s;
+ * 8-15 → 240s; 16-31 → 480s; step ≥ 32 → 900s. Nunca excede o teto efetivo
+ * (cap normalizado: cap < base ⇒ cap = base) e nunca fica abaixo da base.
+ */
+export function laneFullDelayMs(step: number, baseMs: number, capMs: number): number {
+  const base = Number.isFinite(baseMs) && baseMs > 0 ? baseMs : 0
+  const level = laneFullBackoffLevel(Number.isFinite(step) && step >= 1 ? Math.floor(step) : 0)
+  return Math.min(base * 2 ** level, laneFullEffectiveCapMs(baseMs, capMs))
+}
+
+/**
+ * Predicado de exaustão do backoff (subtarefa 1): true exatamente quando o
+ * delay do passo já colidiu com o teto efetivo — o ponto a partir do qual a
+ * notificação `postdeploy_lane_stuck` passa a ter produtor (subtarefa 4).
+ */
+export function laneFullExhausted(step: number, baseMs: number, capMs: number): boolean {
+  return laneFullDelayMs(step, baseMs, capMs) === laneFullEffectiveCapMs(baseMs, capMs)
 }
 
 /**
@@ -672,6 +848,33 @@ export const BATCH_TASKS_SQL = `
          LEFT JOIN agentes a ON a.id = pc.agente_id
         WHERE dr.batch_id = ?`
 
+/**
+ * Query mínima batch→tarefa→projeto para o deploy_kind (subtarefa 2 da correção
+ * pós-deploy de 1415): MESMAS junções canônicas do BATCH_TASKS_SQL acima —
+ * deploy_requests → tarefas → projetos_captados/projeto_motor_config. Sem SQL
+ * novo publicado nem rota nova: consulta puramente interna, fail-open por design
+ * (resolveDeployKindForBatch). DISTINCT evita linhas repetidas quando o lote tem
+ * várias requests/tarefas no mesmo projeto; ORDER BY id dá determinismo ao LIMIT.
+ */
+// ⚠️ DISTINCT + ORDER BY coluna fora do SELECT é rejeitado pelo MySQL real com
+// ONLY_FULL_GROUP_BY ativo (SQL_MODE da base: "...ONLY_FULL_GROUP_BY,..." — a
+// regressão postdeploy-kind-fallback-e-gate-mysql expôs o erro em produção:
+// "Expression #1 of ORDER BY clause is not in SELECT list ... incompatible with
+// DISTINCT"). O fallback de deploy_kind nunca poderia resolver no servidor real.
+// Correção mínima mantendo a semântica (mesma linha ordenada, primeiro valor):
+// subconsulta ordena por projeto e o outer aplica o DISTINCT sobre o único valor.
+const DEPLOY_KIND_BY_BATCH_SQL = `SELECT DISTINCT kind.deploy_kind AS deploy_kind
+         FROM (
+           SELECT pmc.deploy_kind AS deploy_kind
+             FROM deploy_requests dr
+             JOIN tarefas t ON t.id = dr.tarefa_id
+             JOIN projetos_captados pc ON pc.id = t.projeto_id
+             JOIN projeto_motor_config pmc ON pmc.projeto_id = t.projeto_id
+            WHERE dr.batch_id = ?
+            ORDER BY pmc.projeto_id ASC
+            LIMIT 1
+         ) kind`
+
 interface SubtaskRow extends RowDataPacket {
   id: number
   titulo: string
@@ -838,6 +1041,60 @@ export function yieldCorrelationAnchor(batchId: string): string {
 }
 
 /**
+ * Prefixos dos execution_id das reemissões de reagendamento pós-deploy
+ * (handoff — subtarefa 1; wallExtend/retry técnico — subtarefa 2). Exportados
+ * para os testes localizarem as linhas no outbox sem duplicar o literal.
+ */
+export const POSTDEPLOY_HANDOFF_PREFIX = 'postdeploy-handoff-'
+export const POSTDEPLOY_WALL_EXTEND_PREFIX = 'postdeploy-wall-extend-'
+
+/**
+ * Âncora PRÓPRIA da fase de handoff (sessão transferida ao reconciliador):
+ * estável por batch, distinta da âncora de yield e NUNCA derivada da
+ * correlação da mensagem consumida. A cauda determinística (`-h${waitAtMs}`)
+ * é anexada pelo caller — cycles equivalentes do mesmo batch convergem na MESMA
+ * chave lógica `(type, task_id, correlation_id)` e a linha é REARMADA em vez de
+ * acumular spam (tarefa postdeploy-75184de0, subtarefa 1).
+ */
+export function postDeployHandoffCorrelationAnchor(batchId: string): string {
+  return `postdeploy-handoff-${createHash('sha1').update(`handoff:${batchId}`).digest('hex').slice(0, LANE_FULL_ID_TOKEN_CHARS)}-`
+}
+
+/**
+ * Âncora PRÓPRIA da fase de retry técnico (parede física dentro do maxRetries e
+ * INCONCLUSIVO re-agendado) — estável por batch+retryCount, NUNCA derivada da
+ * correlação da mensagem consumida. A cauda determinística `-r${retryCount}` é
+ * anexada pelo caller.
+ *
+ * Por que existe (tarefa postdeploy-de7810db-1464-high, subtarefa 2 — classe
+ * 'gate corrigido num ponto, irmãos esquecidos'): os caminhos de retry/re-
+ * agendamento gravavam a linha com `correlationId = message.correlationId ??
+ * message.messageId` — a MESMA tupla lógica `(type='DEPLOY_BATCH_SUCCEEDED',
+ * task_id, correlation_id)` da linha original já publicada no outbox. No MySQL
+ * real essa inserção colidia com `motor_outbox_logical_key_unique` e virava
+ * no-op silencioso (`ON DUPLICATE KEY UPDATE message_id = message_id`),
+ * descartando o reagendamento — exatamente a classe corrigida na subtarefa 1
+ * para o handoff. Com âncora própria por batch+fase o UNIQUE deixa de ser um
+ * descarte: cada tupla nova é um ciclo novo; ciclos equivalentes do mesmo par
+ * (batch,retryCount) convergem na mesma chave e o rearm acontece via upsert.
+ */
+export function postDeployRetryCorrelationAnchor(batchId: string): string {
+  return `postdeploy-retry-${createHash('sha1').update(`retry:${batchId}`).digest('hex').slice(0, LANE_FULL_ID_TOKEN_CHARS)}-`
+}
+
+/**
+ * Âncora PRÓPRIA da fase de extensão de parede (wallExtend) — estável por
+ * batch, NUNCA derivada da correlação da mensagem consumida. A cauda
+ * determinística `-e${nivel}` é anexada pelo caller (mesma classe corrigida na
+ * subtarefa 2 para retry/handoff: a tupla da mensagem original já publicada no
+ * outbox colidia com motor_outbox_logical_key_unique e o INSERT virava no-op que
+ * descartava o reagendamento).
+ */
+export function postDeployWallExtendCorrelationAnchor(batchId: string): string {
+  return `postdeploy-wall-extend-${createHash('sha1').update(`wall-extend:${batchId}`).digest('hex').slice(0, LANE_FULL_ID_TOKEN_CHARS)}-`
+}
+
+/**
  * Resultado de UMA passada do yield por reativação do pipeline (tarefa
  * task-p2-1385, subtarefa 4) — contadores apenas; nenhuma decisão nova sai daqui.
  */
@@ -992,6 +1249,15 @@ export class PostDeployVerifier {
      * não deslocar slots posicionais de construtores de teste existentes.
      */
     localMissionFloorMs?: number,
+    /**
+     * Teto (ms) do backoff exponencial da reemissão lane-full (subtarefa 2 —
+     * posdeploy-lane-full-backoff-1). Opcional: override POSICIONAL no mesmo
+     * estilo de `laneRetryDelayMs`; sem ele, resolvePostDeployLaneRetryMaxDelayMs()
+     * (env MOTOR_POSTDEPLOY_LANE_RETRY_MAX_MS → 900000 = 15min). Posicionado no
+     * FIM da assinatura para não deslocar slots posicionais de construtores de
+     * teste existentes.
+     */
+    laneRetryMaxDelayMs?: number,
   ) {
     // Identidade da instância atual — usada para registrar dono das leases em
     // motor_active_executions.owner_instance (migration 0145). Formato padrão:
@@ -1011,6 +1277,12 @@ export class PostDeployVerifier {
     // dinâmica; sem ele, null ⇒ resolveMaxConcurrentEfetivo() lê o banco por avaliação.
     this.maxConcurrentOverride = maxConcurrent && maxConcurrent > 0 ? Math.trunc(maxConcurrent) : null
     this.laneRetryDelayMs = laneRetryDelayMs && laneRetryDelayMs > 0 ? laneRetryDelayMs : resolvePostDeployLaneRetryDelayMs()
+    // Teto do backoff: override posicional (> 0) tem prioridade; sem ele, env
+    // MOTOR_POSTDEPLOY_LANE_RETRY_MAX_MS → default 15min. laneFullDelayMs
+    // normaliza teto < base no runtime (delay nunca fica abaixo da base).
+    this.laneRetryMaxDelayMs = laneRetryMaxDelayMs && laneRetryMaxDelayMs > 0
+      ? Math.trunc(laneRetryMaxDelayMs)
+      : resolvePostDeployLaneRetryMaxDelayMs()
     this.heartbeatStaleSeconds = heartbeatStaleSeconds && heartbeatStaleSeconds > 0
       ? Math.ceil(heartbeatStaleSeconds)
       : resolvePostDeployHeartbeatStaleSeconds(this.timeoutMs)
@@ -1034,6 +1306,8 @@ export class PostDeployVerifier {
 
   readonly maxConcurrent: number
   readonly laneRetryDelayMs: number
+  /** Teto (ms) do backoff exponencial da reemissão lane-full (subtarefa 2). */
+  readonly laneRetryMaxDelayMs: number
   /** Override posicional explícito do construtor (null = sem override → resolução dinâmica por avaliação). */
   private readonly maxConcurrentOverride: number | null
   /** Prazo de frescor do heartbeat 'running' (subtarefa 3 — resgate de zumbi). */
@@ -1071,6 +1345,12 @@ export class PostDeployVerifier {
    * tenha semântica real (documentação da própria sonda).
    */
   private sessionProbe: ReturnType<typeof createPostDeploySessionProbe> | null = null
+  /**
+   * Estado intra-processo do watchdog de estagnação (task-p2-1385 subtarefa 2):
+   * último fingerprint observado por batch + ciclos consecutivos sem mudança.
+   */
+  private readonly watchdogStagnationState = new Map<string, { lastFingerprint: string | null; cyclesWithoutChange: number; lastObservedAtMs: number }>()
+  private readonly watchdogStagnantThreshold: number = Math.max(1, Math.trunc(Number(process.env.MOTOR_POSTDEPLOY_WATCHDOG_STAGNANT_CYCLES || 2)) || 2)
 
   /**
    * R1 (tarefa hardening verificacao-pos-deploy): teto de extensões de deadline
@@ -1097,7 +1377,7 @@ export class PostDeployVerifier {
    * construído com esse teto (start.ts), então um projeto configurado com
    * timeout maior que 900s não é cortado pelos 900s fixos.
    */
-  private async resolveEffectiveTimeoutMs(projectSlug: string, provider?: string | null): Promise<number> {
+  private async resolveEffectiveTimeoutMs(projectSlug: string, provider?: string | null, slowModelFloorMs = 0): Promise<number> {
     let configured: number | null = null
     try {
       const [rows] = await this.pool.query<Array<RowDataPacket & { postdeploy_timeout_ms: number | string | null }>>(
@@ -1134,12 +1414,61 @@ export class PostDeployVerifier {
         console.warn('[PostDeployVerifier]', warnMessage, JSON.stringify({ projectSlug, provider: provider ?? null, configuredMs: clamped, floorMs: this.localMissionFloorMs }))
       },
     })
-    return resolution.budgetMs ?? clamped
+    const effective = resolution.budgetMs ?? clamped
+    // Piso 125B (task-p2-1385 subtarefa 5): o piso VENCE o teto genérico —
+    // execução lenta legítima nunca é cortada pelo teto de 2h quando a cadeia
+    // usa 125B em CPU (requisito Alexandre 29/12/2026: orçamento ≥ 3h).
+    return slowModelFloorMs > effective ? slowModelFloorMs : effective
   }
 
   /** O pool expõe o caminho canônico por outbox (motor_outbox)? */
   private hasOutboxPath(): boolean {
     return typeof (this.pool as { query?: unknown }).query === 'function'
+  }
+
+  /**
+   * Grava o contador do ciclo de adiamento lane-full nas colunas da migration
+   * 0143 da linha da verificação do batch (subtarefa 2 — colunas vivas).
+   * Postura de auditoria: tolerante a 0 linhas (batch sem linha pending — o
+   * claim ainda não aconteceu) e a erro de consulta (coluna ausente em scratch
+   * pré-0143, banco sob pressão) — NUNca pode derrubar a reemissão, que é o
+   * mecanismo que impede a perda da mensagem de auditoria.
+   */
+  private async persistLaneDeferCount(batchId: string, step: number): Promise<void> {
+    if (!batchId) return
+    try {
+      await (this.pool as Pool).query(
+        `UPDATE motor_postdeploy_verifications
+            SET lane_defer_count = ?, lane_last_defer_at = NOW(), updated_at = NOW()
+          WHERE batch_id = ?`,
+        [Math.max(0, Math.trunc(step)), batchId],
+      )
+    } catch (error) {
+      console.warn('[PostDeployVerifier] Falha ao gravar contador lane-full na verificação (seguindo com a reemissão):', error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  /**
+   * Lê `lane_defer_count` da linha da verificação do batch — âncora
+   * determinística do passo de adiamento quando a linha lógica do outbox não
+   * existe (subtarefa 2). Null = sem linha/sem informação (caller assume o
+   * comportamento histórico); falha de consulta é silenciosa no mesmo sentido.
+   */
+  private async readVerificationLaneDeferCount(batchId: string): Promise<number | null> {
+    if (!batchId) return null
+    try {
+      const [rows] = await (this.pool as Pool).query<Array<RowDataPacket & { lane_defer_count: number | string }>>(
+        `SELECT lane_defer_count FROM motor_postdeploy_verifications WHERE batch_id = ? LIMIT 1`,
+        [batchId],
+      )
+      if (rows.length === 0) return null
+      const value = Number(rows[0]?.lane_defer_count)
+      return Number.isFinite(value) && value >= 0 ? Math.trunc(value) : null
+    } catch {
+      // Coluna ausente (scratch pré-0143) ou falha de leitura: sem âncora — o
+      // passo cai no comportamento histórico (1), nunca derruba a reemissão.
+      return null
+    }
   }
 
   /**
@@ -1181,8 +1510,21 @@ export class PostDeployVerifier {
    *     quando o ESTADO VISÍVEL muda: primeiro adiamento e cada mudança de
    *     nível de backoff (potências de 2 do contador ⇒ O(log N) linhas em N
    *     ciclos, um por nível), mais transições forçadas via `state.extraTokens`
-   *     (exaustão 'lane_stuck', stale/órfã). Readiamentos do mesmo nível não
+   *     (stale/órfã) e a transição de exaustão do backoff, que o próprio
+   *     `reemitLaneFull` injeta em `lane_stuck` (subtarefa 3 — posdeploy-
+   *     lane-full-backoff-1). Readiamentos do mesmo nível não
    *     gravam nada.
+   * Subtarefa 2 (tarefa posdeploy-lane-full-backoff-1) — BACKOFF COM TETO +
+   * COLUNAS VIVAS:
+   *   • o atraso do adiamento não é mais fixo: `laneFullDelayMs(step, base, cap)`
+   *     (base·2^nível limitado a `laneRetryMaxDelayMs`, default 15min) — step ≥ 32
+   *     satura no teto, não no delay base.
+   *   • as colunas da 0143 têm produtores/leitores reais: cada reemissão grava
+   *     `lane_defer_count = step` e `lane_last_defer_at = NOW()` na linha do
+   *     batch (auditoria tolerante a falha — nunca derruba a reemissão) e, quando
+   *     a linha lógica do outbox ainda não existe, `lane_defer_count` da
+   *     verificação é a âncora determinística do step (fallback antes de
+   *     assumir step = 1).
    * Proteção do incidente 17/12 preservada: `stripLaneFullPrefix` +
    * `stripLaneFullTail` consolidam a cadeia (nenhum empilhamento de prefixo ou
    * de cauda) e todo id passa por `truncateIdUtf8` (≤ 200 bytes, início e
@@ -1205,13 +1547,26 @@ export class PostDeployVerifier {
     const identity = laneFullBatchIdentity({ taskId: message.taskId, payload: message.payload })
     const identitySource = identity === '' || identity === '|' ? `exec:${baseExecutionId}` : identity
     const idToken = createHash('sha1').update(identitySource).digest('hex').slice(0, LANE_FULL_ID_TOKEN_CHARS)
-    const stateToken = computeLaneFullDeferSignature({
-      category: 'postdeploy_lane_full',
-      blockReason: reasonCode,
-      extraTokens: state.extraTokens ?? [],
-    }).slice(0, LANE_FULL_DEFER_KEY_CHARS)
-    const correlationId = `${LANE_FULL_PREFIX}i${idToken}-d${stateToken}`
-    const transition = (state.extraTokens ?? []).filter(Boolean).join('+')
+    // Chaves de LEITURA do ciclo anterior: o estado como chegou (só tokens do
+    // chamador) e a variante exausta (esses tokens + 'lane_stuck') —
+    // subtask 3: quando o ciclo já virou exausto, a linha viva foi rearmada
+    // sob a variante com o token; ler só a chave simples perduria o rastro do
+    // contador e a transição poderia ser reanunciada (ping-pong de chave).
+    // O dedupe por âncora `i<token>-` garante no máximo uma linha pending entre
+    // as duas; a leitura considera as duas em um só round-trip.
+    const lookupExtras = (state.extraTokens ?? []).filter(Boolean).map(String)
+    const lookupSignatureBase = { category: 'postdeploy_lane_full', blockReason: reasonCode } as const
+    const lookupCorrelationPlain = `${LANE_FULL_PREFIX}i${idToken}-d${computeLaneFullDeferSignature({
+      ...lookupSignatureBase,
+      extraTokens: lookupExtras,
+    }).slice(0, LANE_FULL_DEFER_KEY_CHARS)}`
+    const lookupCorrelationStuck = `${LANE_FULL_PREFIX}i${idToken}-d${computeLaneFullDeferSignature({
+      ...lookupSignatureBase,
+      extraTokens: Array.from(new Set([...lookupExtras, LANE_STUCK_TRANSITION_TOKEN])),
+    }).slice(0, LANE_FULL_DEFER_KEY_CHARS)}`
+    const lookupCorrelations = lookupCorrelationStuck === lookupCorrelationPlain
+      ? [lookupCorrelationPlain]
+      : [lookupCorrelationPlain, lookupCorrelationStuck]
 
     // Índice do adiamento (1-based) lido da linha lógica ANTES do rearm:
     // após o ciclo k-1 a linha está com defer_count = k-2 (incrementado uma
@@ -1219,30 +1574,85 @@ export class PostDeployVerifier {
     // Sem ciclo anterior (primeiro adiamento) ou sem outbox, o contador vem
     // da própria cauda `-n<índice>` do execution_id recebido (fallback de
     // transporte) — determinístico nos dois caminhos, sem reloginho/random.
+    // Subtarefa 2: quando a linha do outbox NÃO existe (useOutbox sem linha,
+    // leitura falha, ou caminho sem outbox sem cauda -n), a âncora é
+    // `lane_defer_count` da própria verificação (coluna da 0143, gravada por
+    // persistLaneDeferCount a cada ciclo): step = lane_defer_count + 1. Só sem
+    // nenhuma das duas fontes assume step = 1 (comportamento histórico).
     let step = 1
+    let stepFromOutboxRow = false
     const useOutbox = this.hasOutboxPath()
     if (useOutbox) {
       try {
         const [rows] = await (this.pool as Pool).query<Array<RowDataPacket & { defer_count: number }>>(
           `SELECT defer_count FROM motor_outbox
-            WHERE type = ? AND task_id = ? AND correlation_id = ? LIMIT 1`,
-          [message.type, message.taskId, correlationId],
+            WHERE type = ? AND task_id = ? AND correlation_id IN (?)
+           ORDER BY defer_count DESC LIMIT 1`,
+          [message.type, message.taskId, lookupCorrelations],
         )
-        if (rows.length > 0) step = Number(rows[0]?.defer_count ?? 0) + 2
+        if (rows.length > 0) {
+          step = Number(rows[0]?.defer_count ?? 0) + 2
+          stepFromOutboxRow = true
+        }
       } catch (error) {
-        // Contagem indisponível: trata como primeiro adiamento (visível — o
-        // registro conservador nunca perde a transição, só pode repeti-la).
-        console.error('[PostDeployVerifier] Falha ao ler contador de adiamentos (assumindo passo 1):', error instanceof Error ? error.message : String(error))
+        // Contagem indisponível: cai no fallback da verificação abaixo (e, sem
+        // linha nela, trata como primeiro adiamento — visível, o registro
+        // conservador nunca perde a transição, só pode repeti-la).
+        console.error('[PostDeployVerifier] Falha ao ler contador de adiamentos (fallback para a verificação):', error instanceof Error ? error.message : String(error))
       }
     } else {
       const inherited = /-n(\d+)$/.exec(message.executionId)
       if (inherited) step = Number(inherited[1]) + 2
     }
+    if (!stepFromOutboxRow && step === 1 && batchId) {
+      const anchored = await this.readVerificationLaneDeferCount(batchId)
+      if (anchored !== null && anchored >= 1) step = anchored + 1
+    }
+
+    // Subtarefa 2 — colunas da 0143 em uso: a contagem do ciclo fica registrada
+    // na própria linha da verificação (auditoria tolerante: 0 linhas/erro nunca
+    // impedem o rearm do outbox nem lançam).
+    await this.persistLaneDeferCount(batchId, step)
+
+    // ── Subtarefa 3 (posdeploy-lane-full-backoff-1): produtor de 'lane_stuck' ──
+    // Em qualquer ciclo exausto o token entra na ASSINATURA (cauda `-d` estável
+    // com o token incluído: o rearm continua na mesma linha do outbox, a lane
+    // continua viva em pending com timestamp agora+teto). A EMISSÃO visível
+    // (log com transition + evento de tarefa) acontece apenas na primeira
+    // reemissão exausta do ciclo: transição step-1 não exausto → step exausto,
+    // reconhecida também pela cauda da mensagem recebida (se a mensagem já
+    // trafega na chave exausta, a transição já foi anunciada — não repete).
+    const exhaustedNow = laneFullExhausted(step, this.laneRetryDelayMs, this.laneRetryMaxDelayMs)
+    const signatureExtras = exhaustedNow
+      ? Array.from(new Set([...lookupExtras, LANE_STUCK_TRANSITION_TOKEN]))
+      : lookupExtras
+    const stateToken = computeLaneFullDeferSignature({
+      category: 'postdeploy_lane_full',
+      blockReason: reasonCode,
+      extraTokens: signatureExtras,
+    }).slice(0, LANE_FULL_DEFER_KEY_CHARS)
+    const correlationId = `${LANE_FULL_PREFIX}i${idToken}-d${stateToken}`
+    const newlyExhausted = exhaustedNow
+      && !(step > 1 && laneFullExhausted(step - 1, this.laneRetryDelayMs, this.laneRetryMaxDelayMs))
+      && String(message.correlationId ?? '') !== correlationId
+    const transition = [
+      ...lookupExtras,
+      ...(newlyExhausted && !lookupExtras.includes(LANE_STUCK_TRANSITION_TOKEN)
+        ? [LANE_STUCK_TRANSITION_TOKEN]
+        : []),
+    ].join('+')
 
     const deferredId = truncateIdUtf8(
       `${LANE_FULL_PREFIX}${baseExecutionId}-d${stateToken}-n${step - 1}`,
       MOTOR_OUTBOX_ID_MAX_BYTES,
     )!
+    // Subtarefa 2 — atraso EFETIVO do ciclo: exponencial com teto
+    // (base·2^nível ≤ laneRetryMaxDelayMs). Uma única fonte para os três
+    // consumidores do adiamento: timestamp da mensagem, INTERVAL do rearm no
+    // outbox (é a coluna que o publisher respeita) e o setTimeout do fallback
+    // direto. Steps pequenos crescem por nível; step ≥ 32 fica no teto.
+    const laneDelayMs = laneFullDelayMs(step, this.laneRetryDelayMs, this.laneRetryMaxDelayMs)
+
     const deferred: QueueMessage = {
       ...message,
       messageId: deferredId,
@@ -1252,15 +1662,20 @@ export class PostDeployVerifier {
       // mesmo teto (em reemissões já adiadas o messageId tem 200 bytes — sem
       // truncate esta coluna estourava junto, classe do mesmo incidente).
       causationId: truncateIdUtf8(message.messageId, MOTOR_OUTBOX_ID_MAX_BYTES) ?? undefined,
-      timestamp: new Date(Date.now() + this.laneRetryDelayMs).toISOString(),
+      // Subtarefa 2: atraso exponencial com teto no lugar do delay fixo —
+      // laneDelayMs = laneFullDelayMs(step, base, cap): base·2^nível limitado a
+      // laneRetryMaxDelayMs (default 15min). Steps pequenos crescem por nível;
+      // step ≥ 32 fica no teto, não a 30s fixos.
+      timestamp: new Date(Date.now() + laneDelayMs).toISOString(),
     }
 
     // ── Auditoria somente por mudança de estado visível (subtarefa 5) ──
     // Potências de 2 do contador = mudanças de nível do backoff exponencial
     // (base·2^nível): primeiro adiamento (1), depois 2, 4, 8, … Em N ciclos
     // isto são O(log N) linhas — o loop de ~5s do incidente c913c9b8 gerava
-    // uma por ciclo sem informação nova. Transições semânticas (exaustão/
-    // stale) chegam forçadas via extraTokens pelos chamadores.
+    // uma por ciclo sem informação nova. Transições semânticas (stale/órfã)
+    // chegam forçadas via extraTokens pelos chamadores; a exaustão do teto é
+    // reconhecida internamente (subtarefa 3) e anunciada uma única vez.
     if (isLaneFullVisibleStep(step) || transition.length > 0) {
       await this.logOperation(batchId, 'decision', 'skipped', message, {
         reasonCode,
@@ -1271,12 +1686,25 @@ export class PostDeployVerifier {
           ...(transition ? { transition } : {}),
         },
       })
-      await this.safeRecord(batchId, 'postdeploy_lane_full', {
-        delayMs: this.laneRetryDelayMs,
+      await this.safeRecordLaneEvent(message, batchId, 'postdeploy_lane_full', {
+        delayMs: laneDelayMs,
         ...(state.race ? { race: true } : {}),
         deferCount: step,
         backoffLevel: laneFullBackoffLevel(step),
       })
+      if (newlyExhausted) {
+        // Evento canônico pedido no aceite da tarefa posdeploy-lane-full-backoff-1:
+        // o backoff atingiu o teto (a lane está presa em reemissão máxima, mas
+        // continua viva). UMA emissão por ciclo — reemissões exaustas
+        // subsequentes não repetem (newlyExhausted exige transição real).
+        await this.safeRecordLaneEvent(message, batchId, 'postdeploy_lane_stuck', {
+          deferCount: step,
+          backoffLevel: laneFullBackoffLevel(step),
+          delayMs: laneDelayMs,
+          capMs: Math.max(this.laneRetryMaxDelayMs, this.laneRetryDelayMs),
+          reasonCode,
+        })
+      }
     }
 
     if (useOutbox) {
@@ -1284,7 +1712,7 @@ export class PostDeployVerifier {
         // Await obrigatório: o contrato da lane é "reemissão gravada antes do
         // handle retornar" (fire-and-forget corria com a leitura do outbox em
         // teste e com o crash do processo em produção).
-        await this.upsertLaneFullDeferral(deferred, idToken, Math.max(1, Math.round(this.laneRetryDelayMs / 1000)), step - 1)
+        await this.upsertLaneFullDeferral(deferred, idToken, Math.max(1, Math.round(laneDelayMs / 1000)), step - 1)
       } catch (error) {
         console.error('[PostDeployVerifier] Falha ao reemitir mensagem da lane cheia:', error)
       }
@@ -1298,7 +1726,7 @@ export class PostDeployVerifier {
     const timer = setTimeout(() => {
       transport.publish(this.queueName, deferred, { messageId: deferred.messageId, persistent: true })
         .catch(error => console.error('[PostDeployVerifier] Falha ao publicar mensagem adiada da lane cheia:', error))
-    }, this.laneRetryDelayMs)
+    }, laneDelayMs)
     timer.unref?.()
   }
 
@@ -1355,6 +1783,69 @@ export class PostDeployVerifier {
     )
   }
 
+  /**
+   * Grava ou REARMA a linha única de reagendamento pós-handoff no motor_outbox
+   * (tarefa postdeploy-75184de0, subtarefa 1 — correção do no-op silencioso).
+   *
+   * Contexto: o fluxo histórico gravava a mensagem de handoff com
+   * `correlationId = message.correlationId ?? message.messageId` — a MESMA
+   * tupla lógica `(type='DEPLOY_BATCH_SUCCEEDED', task_id, correlation_id)` da
+   * linha original já publicada. No MySQL real essa inserção colidia com
+   * `motor_outbox_logical_key_unique` e virava no-op (`ON DUPLICATE KEY UPDATE
+   * message_id = message_id`), descartando o reagendamento; além disso a linha
+   * nascia madura (`NOW()`) sem delay futuro.
+   *
+   * Correção: chave PRÓPRIA por batch+fase (âncora exportada + cauda
+   * determinística `-h<waitAtMs>` anexada pelo caller) e timestamp FUTURO via
+   * `DATE_ADD(NOW(), INTERVAL ? SECOND)` — o OutboxPublisher só publica linhas
+   * maduras, então o delay é garantido pela coluna mesmo em rearm.
+   *
+   * Anti-spam/idempotência (mesmo padrão de `upsertLaneFullDeferral`,
+   * espelhado de `DeployRepository.requeueForDeployRetry`): ciclos equivalentes
+   * do handoff convergem na mesma chave lógica ⇒ REARME da linha existente
+   * (status 'pending', attempt zerado, published_at NULL, defer_count+1,
+   * identidade fresca por ciclo em message_id/execution_id/payload/causation).
+   * O dedupe final remove pendências ANTIGAS da MESMA âncora de handoff deste
+   * batch que não são a linha recém-rearmada — nunca toca na linha original
+   * publicada nem em outras fases/batches/filas.
+   */
+  private async upsertHandoffReschedule(
+    deferred: QueueMessage,
+    delaySec: number,
+  ): Promise<void> {
+    await (this.pool as Pool).query(
+      `INSERT INTO motor_outbox
+         (message_id, type, destination_queue, task_id, execution_id, payload_json, timestamp,
+          correlation_id, causation_id, status, attempt, defer_count)
+       VALUES (?, ?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL ? SECOND), ?, ?, 'pending', 0, ?) AS handoff_row
+       ON DUPLICATE KEY UPDATE
+         message_id = handoff_row.message_id,
+         execution_id = handoff_row.execution_id,
+         payload_json = handoff_row.payload_json,
+         timestamp = DATE_ADD(NOW(), INTERVAL ? SECOND),
+         causation_id = handoff_row.causation_id,
+         status = 'pending',
+         attempt = 0,
+         published_at = NULL,
+         defer_count = motor_outbox.defer_count + 1,
+         updated_at = NOW()`,
+      [deferred.messageId, deferred.type, this.queueName, deferred.taskId, deferred.executionId,
+        JSON.stringify(deferred.payload), delaySec, deferred.correlationId ?? null, deferred.causationId ?? null,
+        0, delaySec],
+    )
+    // Dedupe restrito à âncora de HANDOFF deste batch: nunca toca na linha
+    // original publicada (tupla da mensagem consumida), em outras fases/âncoras,
+    // batches ou filas.
+    await (this.pool as Pool).query(
+      `DELETE FROM motor_outbox
+        WHERE type = ? AND task_id = ? AND destination_queue = ?
+          AND status = 'pending'
+          AND correlation_id LIKE ? AND correlation_id <> ?`,
+      [deferred.type, deferred.taskId, this.queueName, `${POSTDEPLOY_HANDOFF_PREFIX}%`, deferred.correlationId ?? ''],
+    )
+  }
+
+  /** Prefixo do execution_id das reemissões de retry técnico pós-deploy. */
   async handle(message: QueueMessage): Promise<void> {
     if (message.type !== 'DEPLOY_BATCH_SUCCEEDED') return
     const batchId = String(message.payload?.batchId ?? '')
@@ -1502,17 +1993,16 @@ export class PostDeployVerifier {
     const operationId = randomUUID()
     try {
       await this.logOperation(batchId, 'received', 'executed', message, { operationId })
+      // Decisão MANUAL vs auditoria automática passa SEMPRE pelo resolver interno
+      // (subtarefa 2): payload.deployKind quando presente; senão a config do projeto
+      // via batch→tarefa→projeto — reentradas sem payload (retry/bootScan/resume/
+      // sessionHandedOff) não podem ignorar projeto_motor_config.deploy_kind='manual'.
+      const deployKind = await this.resolveDeployKindForBatch(batchId, message)
       // Deploy manual não tem um endpoint ou evidência HTTP produzida pelo
       // motor. A conclusão é deliberadamente positiva e auditável, deixando
       // explícita a responsabilidade da verificação humana.
-      if (message.payload?.deployKind === 'manual') {
-        await this.safeRecord(batchId, 'postdeploy_manual_verification_required', {
-          instruction: 'Verificar manualmente o serviço/projeto após a promoção.',
-        })
-        await this.persistVerification(batchId, 'consistent', JSON.stringify({ status: 'MANUAL', manualVerificationRequired: true }), 0)
-        await this.logOperation(batchId, 'completed', 'succeeded', message, {
-          operationId, reasonCode: 'manual_deploy_verification_required',
-        })
+      if (deployKind === 'manual') {
+        await this.recordManualVerificationRequired(batchId, message, operationId)
         return
       }
       await this.runVerification(batchId, message, operationId)
@@ -1620,6 +2110,59 @@ export class PostDeployVerifier {
     // 4) Decisão consciente: não-DB relança (caminho DLQ); DB retorna (ack).
     if (!database) {
       throw error instanceof Error ? error : new Error(String(error))
+    }
+  }
+
+  /**
+   * Encerramento MANUAL canônico (extraído para o handle() E o boot scan usarem o
+   * MESMO caminho — regra da casa "gate corrigido num ponto exige varrer os irmãos"):
+   * registra postdeploy_manual_verification_required + persiste verificação
+   * consistent/MANUAL + log completed succeeded com reasonCode único por caminho.
+   */
+  private async recordManualVerificationRequired(
+    batchId: string,
+    message: QueueMessage,
+    operationId: string,
+    opts?: { source?: 'boot_scan' },
+  ): Promise<void> {
+    await this.safeRecord(batchId, 'postdeploy_manual_verification_required', {
+      instruction: 'Verificar manualmente o serviço/projeto após a promoção.',
+    })
+    await this.persistVerification(batchId, 'consistent', JSON.stringify({ status: 'MANUAL', manualVerificationRequired: true }), 0)
+    await this.logOperation(batchId, 'completed', 'succeeded', message, {
+      operationId,
+      ...(opts?.source ? { source: opts.source } : {}),
+      reasonCode: 'manual_deploy_verification_required',
+    })
+  }
+
+  /**
+   * Fonte única da decisão MANUAL vs auditoria automática (subtarefa 2 da correção
+   * pós-deploy de 1415): quem decide e quem usa compartilham esta resolução — não
+   * mais `message.payload?.deployKind` isolado. Precedência:
+   *   1. payload.deployKind quando presente ('manual' ⇒ encerramento humano);
+   *   2. senão projeto_motor_config.deploy_kind via batch→tarefa→projeto
+   *      (DEPLOY_KIND_BY_BATCH_SQL); NULL/ausente/desconhecido ⇒ NÃO-manual —
+   *      mesma semântica do default ?? 'blue-green-api' de DeployRepository;
+   *   3. falha de consulta NUNCA trava o pós-deploy: warn + seguir como não-manual
+   *      (fail-open dos gates deste arquivo).
+   */
+  private async resolveDeployKindForBatch(batchId: string, message: QueueMessage): Promise<PostDeployKind | null> {
+    const fromPayload = message.payload?.deployKind
+    if (fromPayload === 'manual') return 'manual'
+    try {
+      const [rows] = await this.pool.query<Array<RowDataPacket & { deploy_kind?: string | null }>>(DEPLOY_KIND_BY_BATCH_SQL, [batchId])
+      const raw = String(rows[0]?.deploy_kind ?? '').trim()
+      // ENUM estrito do MySQL só aceita os quatro valores; qualquer outro conteúdo
+      // é tratado como ausente (não-manual), nunca inventa decisão humana.
+      if (!raw || !POST_DEPLOY_KINDS.includes(raw as PostDeployKind)) return null
+      return raw as PostDeployKind
+    } catch (error) {
+      console.warn(
+        `[PostDeployVerifier] Falha ao resolver deploy_kind do batch ${batchId} — seguindo como NÃO-MANUAL (fail-open):`,
+        error instanceof Error ? error.message : String(error),
+      )
+      return null
     }
   }
 
@@ -1756,11 +2299,22 @@ export class PostDeployVerifier {
                   signature: wallSignature,
                   result: { batchId, budgetExtends: budgetExtends + 1, maxWallExtends: this.wallExtendsMax, retryCountConsumed: false, sessionKey: preservedKey, agentId, origem: 'r3_retry_probe' },
                 })
+                // Chave lógica PRÓPRIA da fase wallExtend (subtarefa 2 — classe
+                // postdeploy-de7810db): NUNCA a tupla `(task_id=message.taskId,
+                // correlation_id=message.correlationId ?? messageId)` da mensagem
+                // consumida — essa linha já está publicada no outbox e o INSERT
+                // colidia com motor_outbox_logical_key_unique virando no-op que
+                // descartava o reagendamento (mesma classe do handoff/subtarefa 1).
+                // Âncora determinística por batch + cauda do nível de extensão:
+                // ciclos equivalentes convergem na mesma chave (no-op benigno — é o
+                // MESMO reagendamento); níveis distintos geram chaves distintas; a
+                // tupla original publicada nunca é tocada. Timing preservado ao
+                // histórico (NOW(), sem delay novo — só a mecânica de chave muda).
                 const wallWaitMessage = createQueueMessage({
                   type: 'DEPLOY_BATCH_SUCCEEDED',
                   taskId: String(message.taskId || '').trim() || batchId,
                   executionId: boundedPostdeployId(`postdeploy-wall-extend-${batchId}-${Date.now()}`),
-                  correlationId: message.correlationId ?? message.messageId,
+                  correlationId: `${postDeployWallExtendCorrelationAnchor(batchId)}e${budgetExtends + 1}`,
                   causationId: message.messageId,
                   payload: { batchId, retry: true, wallExtend: true },
                 })
@@ -1922,11 +2476,155 @@ export class PostDeployVerifier {
       }
     }
 
+    // ── Gate de reutilização de sessão por commit (task-p2-1463, sub 2; corretiva postdeploy-3ad93856 / sub 2) ──
+    // Antes de criar qualquer sessão nova (primeira rodada, retry, retry-scan,
+    // refação manual ou retomada level-triggered bootScan/resumePendingRetries),
+    // verifica se já existe alguma verificação pós-deploy para o mesmo
+    // `deploy_batches.expected_commit`. A varredura INCLUI O PRÓPRIO BATCH
+    // (`includeCurrentBatch: true`): a chave embute o slug do modelo da cadeia
+    // e, quando a capacidade troca de modelo entre lançamentos, a key que seria
+    // gerada agora difere da persistida — excluir o batch corrente deixava o
+    // lookup cego exatamente nesse cenário (duas sessões concorrentes para o
+    // mesmo commit no lote deploy-e547d365). Sessões anteriores DO MESMO lote só
+    // são candidatas quando sua lease de intenção já venceu (guarda canônica
+    // `intent_lease_expires_at > NOW()` exclui claim em andamento); a intenção
+    // VIVA da execução corrente nunca é candidata dela mesma e quem decide a
+    // corrida claim×gate continua sendo o CAS. O formato da sessionKey NÃO muda:
+    // a independência de modelo vive no lookup por COMMIT, não na chave.
+    // Só roda quando o fluxo de retry/pausa/parede acima NÃO já selecionou uma
+    // sessão para retomar (`resumeInSameSession === null`).
+    let commitReusePromptOverride: string | null = null
+    if (resumeInSameSession === null) {
+      const expectedCommit = await this.resolveExpectedCommitForBatch(batchId)
+      if (expectedCommit) {
+        let candidates: Awaited<ReturnType<typeof findPostDeploySessionsByCommit>> = []
+        try {
+          candidates = await findPostDeploySessionsByCommit({
+            pool: this.pool,
+            expectedCommit,
+            excludeBatchId: batchId,
+            includeCurrentBatch: true,
+            fallbackAgentId: (tasks[0]?.agent_id || '').trim() || null,
+          })
+        } catch (lookupError) {
+          console.warn(`[PostDeployVerifier] Lookup de sessão por commit falhou (fail-open p/ sessão nova) batch=${batchId}:`, lookupError instanceof Error ? lookupError.message : String(lookupError))
+        }
+        const candidate = candidates[0] ?? null
+        let probeStatus: PostDeploySessionProbeStatus | null = null
+        let probeReason = 'sem_candidato'
+        if (candidate) {
+          probeStatus = 'unknown'
+          probeReason = 'console_indisponivel_para_sondagem'
+          if (this.rescueConsoleApi) {
+            try {
+              const probeResult = await this.sessionProbeFor().probe({
+                sessionId: '',
+                sessionKey: candidate.sessionKey,
+                agentId: candidate.agentId,
+              })
+              probeStatus = probeResult.status
+              probeReason = probeResult.reason
+            } catch (probeError) {
+              probeReason = `sonda_lancou_erro:${probeError instanceof Error ? probeError.message : String(probeError)}`
+            }
+          }
+        }
+        const decision = decidePostDeployCommitSessionAction({ candidate, probeStatus })
+        if (decision.action === 'attach_and_wait' && decision.candidate) {
+          await this.persistMonitorSessionKey(batchId, decision.candidate.sessionKey)
+          const waitAtMs = Date.now() + this.yieldRequeueDelayMs
+          const waitMessage = createQueueMessage({
+            type: 'DEPLOY_BATCH_SUCCEEDED',
+            taskId: String(message.taskId || '').trim() || batchId,
+            executionId: boundedPostdeployId(`postdeploy-commit-wait-${batchId}-${waitAtMs}`),
+            correlationId: `${yieldCorrelationAnchor(batchId)}${waitAtMs}`,
+            causationId: message.messageId,
+            timestamp: new Date(waitAtMs).toISOString(),
+            payload: { batchId, retry: true },
+          })
+          if (await this.rependRunningToPendingForYield(batchId)) {
+            try {
+              await this.insertRetryOutbox(this.pool, waitMessage, { respectMessageTimestamp: true })
+            } catch (outboxError) {
+              console.error(`[PostDeployVerifier] Commit reuse hold — falha ao re-enfileirar batch ${batchId}:`, outboxError instanceof Error ? outboxError.message : String(outboxError))
+            }
+          }
+          await this.safeRecord(batchId, 'postdeploy_commit_session_attached_wait', {
+            batchId,
+            expectedCommit,
+            ...decision.audit,
+            probeReason,
+            reason: decision.reason,
+            newSessionCreated: false,
+          })
+          await this.logOperation(batchId, 'decision', 'executed', message, {
+            reasonCode: 'postdeploy_commit_session_attached_wait',
+            result: { batchId, expectedCommit, ...decision.audit, probeReason, reason: decision.reason, newSessionCreated: false },
+          })
+          return
+        }
+        if (decision.action === 'send_redo_verdict_message' && decision.candidate) {
+          await this.persistMonitorSessionKey(batchId, decision.candidate.sessionKey)
+          resumeInSameSession = {
+            sessionId: `postdeploy-resume:${decision.candidate.sessionKey}`,
+            sessionKey: decision.candidate.sessionKey,
+            agentId: decision.candidate.agentId,
+          }
+          commitReusePromptOverride = `Você fez a análise pós deploy do commit ${expectedCommit}. Envie novamente o seu veredicto.`
+          await this.safeRecord(batchId, 'postdeploy_commit_session_redo_verdict', {
+            batchId,
+            expectedCommit,
+            ...decision.audit,
+            probeReason,
+            reason: decision.reason,
+            newSessionCreated: false,
+          })
+          await this.logOperation(batchId, 'decision', 'executed', message, {
+            reasonCode: 'postdeploy_commit_session_redo_verdict',
+            result: { batchId, expectedCommit, ...decision.audit, probeReason, reason: decision.reason, newSessionCreated: false },
+          })
+        } else if (decision.action === 'send_retry_analysis_message' && decision.candidate) {
+          await this.persistMonitorSessionKey(batchId, decision.candidate.sessionKey)
+          resumeInSameSession = {
+            sessionId: `postdeploy-resume:${decision.candidate.sessionKey}`,
+            sessionKey: decision.candidate.sessionKey,
+            agentId: decision.candidate.agentId,
+          }
+          commitReusePromptOverride = `A sua análise pós deploy anterior do commit ${expectedCommit} resultou em veredicto inconclusivo. Tente refazer a análise do commit ${expectedCommit} e produza um veredicto.`
+          await this.safeRecord(batchId, 'postdeploy_commit_session_retry_analysis', {
+            batchId,
+            expectedCommit,
+            ...decision.audit,
+            probeReason,
+            reason: decision.reason,
+            newSessionCreated: false,
+          })
+          await this.logOperation(batchId, 'decision', 'executed', message, {
+            reasonCode: 'postdeploy_commit_session_retry_analysis',
+            result: { batchId, expectedCommit, ...decision.audit, probeReason, reason: decision.reason, newSessionCreated: false },
+          })
+        } else {
+          await this.safeRecord(batchId, 'postdeploy_commit_session_create_new', {
+            batchId,
+            expectedCommit,
+            ...decision.audit,
+            probeReason,
+            reason: decision.reason,
+            newSessionCreated: true,
+          })
+          await this.logOperation(batchId, 'decision', 'executed', message, {
+            reasonCode: 'postdeploy_commit_session_create_new',
+            result: { batchId, expectedCommit, ...decision.audit, probeReason, reason: decision.reason, newSessionCreated: true },
+          })
+        }
+      }
+    }
+
     // Carrega subtarefas, commits e test_runs para cada tarefa
     const context = await this.buildContext(batchId, tasks)
 
-    // Resolve prompt gerenciado
-    const prompt = await this.prompts.resolve(batchId, {
+    // Resolve prompt gerenciado (ou mensagem direta de reenvio/refação por commit)
+    const promptText = commitReusePromptOverride ?? (await this.prompts.resolve(batchId, {
       batchId,
       tasks: context.tasks.map(t => ({
         taskId: t.task_id,
@@ -1942,7 +2640,7 @@ export class PostDeployVerifier {
       // a presença dela no texto final mesmo quando o template DB não tem o
       // marcador — mesmo padrão do postDeployProtocolGuard).
       alvos: montarSecaoAlvosPosDeploy(alvos),
-    })
+    })).text
 
     // Carrega cadeia MONITOR do projeto e registra execução ativa do monitor.
     // task-p2-1116: o modelo inicial da cadeia vai na linha de execução para
@@ -1954,7 +2652,13 @@ export class PostDeployVerifier {
     // ao teto. Usado no lease (expires_at = efetivo + 5min) e no deadlineAt do
     // executeTask — o teto do launcher (start.ts) é o mesmo, então o deadline
     // por projeto não é cortado pelos 900s fixos.
-    const timeoutEfetivoMs = await this.resolveEffectiveTimeoutMs(tasks[0]!.project_slug, provider)
+    // task-p2-1385 subtarefa 5 (incidente deploy-9de38e59): a família 125B em
+    // CPU (qwen3.8-flash-next / llama-cpu-125b) roda naturalmente lenta — quando
+    // a cadeia inclui um desses modelos, o orçamento efetivo tem PISO de 3h
+    // (acima do teto genérico de 2h), para o watchdog de stall do Gateway não
+    // cortar execução legítima com a parede run_timeout de ~3h.
+    const slowFloorMs = resolveSlowModelFloorMs(models)
+    const timeoutEfetivoMs = await this.resolveEffectiveTimeoutMs(tasks[0]!.project_slug, provider, slowFloorMs)
     // Registro da execução + guarda da lane PRÓPRIA (subtarefa 3). Recusado
     // por lane cheia na corrida (outra auditoria ocupou a vaga após o claim):
     // desfaz o claim pending atomicamente e reemite com delay — nenhum
@@ -2083,7 +2787,7 @@ export class PostDeployVerifier {
       try {
         result = await this.worker.executeTask(
           execution,
-          prompt.text,
+          promptText,
           models,
           undefined,
           undefined,
@@ -2100,6 +2804,68 @@ export class PostDeployVerifier {
         model: result.model ?? null,
         error: result.error ?? null,
       })
+
+      // Lanes sem handoffSessionOnTimeout (postDeployWorker): se o launcher
+      // devolveu sessionHandedOff=true, a sessão anterior segue viva no
+      // Gateway e nenhuma segunda sessão concorrente foi aberta. Não chamar
+      // classifyFailureSignature (a mensagem de erro do handoff fala em
+      // 'reconciliador', o que não vale para esta lane), não queimar
+      // maxRetries/budget_extends e não persistir veredito. Mantém a
+      // verificação pendente e reagenda pelo outbox da fila dedicada.
+      if (result.sessionHandedOff) {
+        await this.safeRecord(batchId, 'postdeploy_verification_handed_off', {
+          batchId,
+          previousSessionId: execution.sessionId ?? null,
+          candidateModel: result.model ?? models[0] ?? null,
+          attempts: result.attempts,
+          error: result.error ?? null,
+          retryCountConsumed: false,
+        })
+        await this.logOperation(batchId, 'decision', 'executed', message, {
+          reasonCode: 'postdeploy_verification_handed_off',
+          result: {
+            batchId,
+            previousSessionId: execution.sessionId ?? null,
+            candidateModel: result.model ?? models[0] ?? null,
+            retryCountConsumed: false,
+          },
+        })
+        await this.pool.query<ResultSetHeader>(
+          `UPDATE motor_postdeploy_verifications
+              SET status = 'pending',
+                  heartbeat_at = NOW(),
+                  updated_at = NOW()
+            WHERE batch_id = ?
+              AND status = 'running'`,
+          [batchId],
+        )
+        // Reagendamento pós-handoff (tarefa postdeploy-75184de0, subtarefa 1):
+        // chave lógica PRÓPRIA por batch+fase (âncora exportada + cauda
+        // determinística de ciclo — nunca a correlação da mensagem consumida,
+        // que colidia com `motor_outbox_logical_key_unique` e descartava o
+        // reagendamento como no-op silencioso); timestamp FUTURO gravado pela
+        // própria coluna (`upsertHandoffReschedule` usa DATE_ADD(NOW(), …)),
+        // delay = histerese canônica do yield; deployKind propagado quando a
+        // mensagem original o carrega. Ciclos equivalentes REARMAM a mesma linha.
+        const waitAtMs = Date.now() + this.yieldRequeueDelayMs
+        const handoffPayload: Record<string, unknown> = {
+          batchId,
+          retry: true,
+          sessionHandedOff: true,
+          ...(message.payload?.deployKind !== undefined ? { deployKind: message.payload.deployKind } : {}),
+        }
+        const handoffMessage = createQueueMessage({
+          type: 'DEPLOY_BATCH_SUCCEEDED',
+          taskId: String(message.taskId || '').trim() || batchId,
+          executionId: boundedPostdeployId(`${POSTDEPLOY_HANDOFF_PREFIX}${batchId}-h${waitAtMs}`),
+          correlationId: `${postDeployHandoffCorrelationAnchor(batchId)}h${waitAtMs}`,
+          causationId: message.messageId,
+          timestamp: new Date(waitAtMs).toISOString(),
+          payload: handoffPayload,
+        })
+        await this.upsertHandoffReschedule(handoffMessage, Math.max(1, Math.round(this.yieldRequeueDelayMs / 1000)))
+        return
+      }
 
       // Parede física ≠ veredito do modelo (subtarefa 4): quando o worker
       // devolve success=false com erro de orçamento (compaction/output_limit/
@@ -2167,11 +2933,15 @@ export class PostDeployVerifier {
                 signature,
                 result: { batchId, budgetExtends: budgetExtends + 1, maxWallExtends: this.wallExtendsMax, retryCountConsumed: false, sessionKey: wallProbe?.sessionKey ?? null, agentId: wallProbe?.agentId ?? null },
               })
+              // Chave lógica PRÓPRIA da fase wallExtend (subtarefa 2 — mesma
+              // correção do irmão acima): âncora por batch + cauda do nível de
+              // extensão; nunca a tupla da mensagem consumida (colidia com o
+              // UNIQUE e descartava o reagendamento como no-op silencioso).
               const extendMessage = createQueueMessage({
                 type: 'DEPLOY_BATCH_SUCCEEDED',
                 taskId: message.taskId,
                 executionId: boundedPostdeployId(`postdeploy-wall-extend-${batchId}-${Date.now()}`),
-                correlationId: message.correlationId ?? message.messageId,
+                correlationId: `${postDeployWallExtendCorrelationAnchor(batchId)}e${budgetExtends + 1}`,
                 causationId: message.messageId,
                 payload: { batchId, retry: true, wallExtend: true },
               })
@@ -2200,6 +2970,27 @@ export class PostDeployVerifier {
             await this.logOperation(batchId, 'failed', 'failed', message, { reasonCode: 'postdeploy_wall_exhausted', signature, budgetExtends })
             return
           }
+          // task-p2-1385 subtarefa 5 (requisito 2, commit ad13f97c — conformação
+          // à base atual): espera ATIVA de "viva e evoluindo" antes da parede.
+          // Parede é sentença sobre o RUN, não sobre a SESSÃO: onde a sondagem
+          // imediata (R1) NÃO trouxe evidência conclusiva (sem snapshot ou
+          // unknown) e há Console consultável, a sessão ganha uma janela ativa
+          // para provar vida/progresso antes de qualquer sentença — viva e
+          // evoluindo (ou terminal com veredito) ⇒ parede RETIDA; dead/unknown
+          // após a janela ⇒ sentença histórica com trilha. Contratos R1/R3 da
+          // base (alive+progresso ⇒ extensão; alive sem progresso ⇒ histórico;
+          // teto esgotado ⇒ bloqueio honesto) permanecem a fonte intocada.
+          let wallHold: { hold: boolean; sessionKey: string; agentId: string; outcome?: SessionEvolutionWaitOutcome } | null = null
+          if (this.rescueConsoleApi && (wallProbe === null || wallProbe.probeResult.status === 'unknown')) {
+            wallHold = await this.holdWallIfSessionAlive(batchId, String(tasks[0]?.task_id ?? ''))
+            if (wallHold.hold) {
+              await this.logOperation(batchId, 'completed', 'succeeded', message, {
+                reasonCode: 'postdeploy_wall_withheld_session_alive',
+                result: { signature, outcome: wallHold.outcome ?? null },
+              })
+              return
+            }
+          }
           await this.safeRecord(batchId, 'postdeploy_physical_wall', wallEvidence)
           try {
             await this.notifier.notify({
@@ -2211,16 +3002,44 @@ export class PostDeployVerifier {
             console.warn('[PostDeployVerifier] falha ao alertar parede física (fail-open):', notifyError instanceof Error ? notifyError.message : String(notifyError))
           }
           if (retryCount < this.maxRetries) {
+            // Guard de corrida (task-p2-1385 subtarefa 5, requisito 3, commit
+            // ad13f97c): após a espera ativa, se a sessão reviveu entre a janela
+            // e a reemissão, REAPROVEITAR a sessão viva — nunca reemitir retry
+            // que abriria segunda sessão por cima dela. A linha segue 'running';
+            // a adoção pelas varreduras + watchdog de estagnação convergem.
+            if (wallHold && wallHold.sessionKey) {
+              const reprobe = await this.sessionProbeFor()
+                .probe({ sessionId: '', sessionKey: wallHold.sessionKey, agentId: wallHold.agentId })
+                .catch(() => null)
+              if (reprobe?.status === 'alive') {
+                await this.safeRecord(batchId, 'postdeploy_wall_retry_reuses_live_session', {
+                  batchId,
+                  sessionKey: wallHold.sessionKey,
+                  motivo: 'sessao_viva_no_momento_do_retry',
+                })
+                await this.logOperation(batchId, 'completed', 'succeeded', message, {
+                  reasonCode: 'postdeploy_wall_retry_reuses_live_session',
+                  result: { signature },
+                })
+                return
+              }
+            }
             // Retry técnico dentro do maxRetries (mesmo destino de retry do
             // caminho INCONCLUSIVO): reagenda a missão pelo outbox da fila
             // dedicada; nenhum veredito do modelo é aplicado.
             await this.persistVerification(batchId, 'failed', JSON.stringify({ wall: true, signature }), retryCount + 1)
             await this.safeRecord(batchId, 'postdeploy_physical_wall_rescheduled', { retryCount: retryCount + 1, signature })
+            // Chave lógica PRÓPRIA da fase de retry técnico (subtarefa 2): âncora
+            // por batch + cauda do número do ciclo (`-r<retryCount+1>`); nunca a
+            // tupla `(task_id=message.taskId, correlation_id=mensagem consumida)` —
+            // essa linha já publicada colidia com motor_outbox_logical_key_unique e
+            // descartava o reagendamento como no-op silencioso. Timing preservado ao
+            // histórico (NOW(), sem delay novo).
             const retryMessage = createQueueMessage({
               type: 'DEPLOY_BATCH_SUCCEEDED',
               taskId: message.taskId,
               executionId: buildPostdeployRetryExecutionId(message.executionId, retryCount + 1),
-              correlationId: message.correlationId ?? message.messageId,
+              correlationId: `${postDeployRetryCorrelationAnchor(batchId)}r${retryCount + 1}`,
               causationId: message.messageId,
               payload: { batchId, retry: true },
             })
@@ -2409,12 +3228,15 @@ export class PostDeployVerifier {
         await this.safeRecord(batchId, 'postdeploy_inconclusivo_rescheduled', {
           retryCount: verification.retry_count + 1,
         })
-        // Enqueue retry
+        // Enqueue retry — chave lógica PRÓPRIA da fase de retry técnico
+        // (subtarefa 2): âncora por batch + cauda do ciclo (`-r<retry+1>`); nunca a
+        // tupla da mensagem consumida (colidia com o UNIQUE e descartava o
+        // reagendamento como no-op silencioso). Timing preservado ao histórico.
         const retryMessage = createQueueMessage({
           type: 'DEPLOY_BATCH_SUCCEEDED',
           taskId: message.taskId,
           executionId: buildPostdeployRetryExecutionId(message.executionId, verification.retry_count + 1),
-          correlationId: message.correlationId ?? message.messageId,
+          correlationId: `${postDeployRetryCorrelationAnchor(batchId)}r${verification.retry_count + 1}`,
           causationId: message.messageId,
           payload: { batchId, retry: true },
         })
@@ -2453,7 +3275,7 @@ export class PostDeployVerifier {
         continue
       }
 
-      // Cria tarefa de correção (pausada)
+      // Cria tarefa de correção (despausada, auto_start=1 — padrão anti-incidente-1247)
       const correctionTaskId = await this.createCorrectionTask(
         task,
         finding,
@@ -2512,8 +3334,14 @@ export class PostDeployVerifier {
         batchId,
       })
 
-      // Insere tarefa pausada. `tarefas` NÃO tem coluna `status` física —
+      // Insere tarefa DESPAUSADA com auto_start=1 (espelho DeployRepository
+      // deployfix-, 2026-12-09). `tarefas` NÃO tem coluna `status` física —
       // status é derivado (DerivedTaskStatusResolver); tarefa nova ⇒ 'planned'.
+      // Nascer pausada (paused_at=NOW()) fazia o TASK_RESUME_REQUESTED publicado
+      // na mesma transação ser rejeitado pelo coordenador (task_paused) e a
+      // correção morrer em silêncio — padrão anti-incidente-1247: o resume agora
+      // casa porque a tarefa já nasce apta a executar e o auto_start=1 libera o
+      // intake automático sem esperar comando humano.
       //
       // Relação estruturada origem→corretiva (tarefa revisão-da-incongruente,
       // migration 0149): `correcao_origem_tarefa_id` é gravada na MESMA
@@ -2522,9 +3350,9 @@ export class PostDeployVerifier {
       // ela é o `originTask` e a terceira tarefa C nasce apontando para B.
       const [result] = await connection.query<ResultSetHeader>(
         `INSERT INTO tarefas
-           (external_id, projeto_id, titulo, descricao, tipo, correcao_origem_tarefa_id, paused_at, created_at, updated_at)
+           (external_id, projeto_id, titulo, descricao, tipo, correcao_origem_tarefa_id, auto_start, paused_at, created_at, updated_at)
          VALUES
-           (?, ?, ?, ?, 'desenvolvimento', ?, NOW(), NOW(), NOW())`,
+           (?, ?, ?, ?, 'desenvolvimento', ?, 1, NULL, NOW(), NOW())`,
         [
           externalId,
           originTask.projeto_id,
@@ -3031,11 +3859,27 @@ export class PostDeployVerifier {
    * chave e no fallback canônico — exatamente o comportamento histórico desses pontos.
    */
   private async resolveProbeAgentId(sessionKey: string, batchId: string): Promise<string> {
+    return (await this.resolveProbeAgentWithTrust(sessionKey, batchId)).agentId
+  }
+
+  /**
+   * Unificação R4 (base, precedência da chave) × task-p2-1385 subtarefa 5 (indicação
+   * de confiança): `trusted=true` quando o agente veio DA CHAVE (`agent:<id>:…`) ou do
+   * registro da tarefa; `false` apenas no fallback 'biblioteca-global' — 404 sob agente
+   * não-confiável não é morte (incidente deploy-9de38e59).
+   */
+  private async resolveProbeAgentWithTrust(sessionKey: string, batchId: string): Promise<{ agentId: string; trusted: boolean }> {
+    const raw = String(sessionKey ?? '').trim()
+    if (raw.startsWith('agent:') && String(raw.split(':')[1] ?? '').trim().length > 0) {
+      return { agentId: resolveAgentIdFromSessionKey(raw), trusted: true }
+    }
     try {
       const tasks = await this.loadBatchTasks(batchId)
-      return resolveAgentIdFromSessionKey(sessionKey, (tasks[0]?.agent_id || '').trim() || null)
+      const fromTask = String(tasks[0]?.agent_id ?? '').trim()
+      if (fromTask) return { agentId: resolveAgentIdFromSessionKey(raw, fromTask), trusted: true }
+      return { agentId: resolveAgentIdFromSessionKey(raw), trusted: false }
     } catch {
-      return resolveAgentIdFromSessionKey(sessionKey)
+      return { agentId: resolveAgentIdFromSessionKey(raw), trusted: false }
     }
   }
 
@@ -3075,19 +3919,32 @@ export class PostDeployVerifier {
         const sessionKey = String(row.session_key ?? '').trim()
         if (!sessionKey) continue
 
-        // R4: precedência canônica — agente REAL da chave (`agent:<id>:…`) vence o registro da tarefa;
-        // tasks[0].agent_id e 'biblioteca-global' só como fallback (chave sem prefixo agent:).
-        const agentId = await this.resolveProbeAgentId(sessionKey, batchId)
+        // R4 + confiança (task-p2-1385 subtarefa 5): agente REAL da chave vence o registro
+        // da tarefa; 404 sob agente NÃO-confiável (fallback puro) não é morte.
+        const probeAgent = await this.resolveProbeAgentWithTrust(sessionKey, batchId)
+        const agentId = probeAgent.agentId
 
         // O predicado determinístico é o describe: só o 404 CANÔNICO
         // (`Console HTTP 404: …`, ConsoleHttpApi.request) prova que a sessão
-        // não existe. Sessão viva ou erro incerto ⇒ nunca crema.
+        // não existe — E apenas quando o agente usado é confiável. Sessão viva
+        // ou erro incerto ⇒ nunca crema.
         try {
           await this.rescueConsoleApi.getSessionStatus({ sessionId: '', sessionKey, agentId })
           continue
         } catch (error) {
           if (!isSessionNotFoundError(error)) {
             console.warn(`[PostDeployVerifier] Claim-cremação — describe incerto p/ batch ${batchId} (fallback: janela longa + lease):`, error instanceof Error ? error.message : String(error))
+            continue
+          }
+          if (!probeAgent.trusted) {
+            // 404 sob agente não-confiável: ausência de evidência sob agente
+            // errado — NÃO crema; o próximo ciclo re-decide com o agente resolvido.
+            await this.safeRecord(batchId, 'postdeploy_cremation_skipped_untrusted_agent', {
+              batchId,
+              sessionKey,
+              agentId,
+              motivo: 'describe_404_sob_agente_nao_confianca',
+            })
             continue
           }
         }
@@ -4406,6 +5263,14 @@ export class PostDeployVerifier {
           if (isOrphanRunning && heartbeatStale) {
             await this.logStaleRescue(batchId, syntheticMessage, retryCount)
           }
+          // Boot scan também respeita o encerramento MANUAL via config do projeto:
+          // antes desta correção a varredura chamava runVerification direto e um
+          // projeto com deploy_kind='manual' recebia auditoria HTTP indevida no boot.
+          const bootDeployKind = await this.resolveDeployKindForBatch(batchId, syntheticMessage)
+          if (bootDeployKind === 'manual') {
+            await this.recordManualVerificationRequired(batchId, syntheticMessage, operationId, { source: 'boot_scan' })
+            continue
+          }
           await this.runVerification(batchId, syntheticMessage, operationId)
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error)
@@ -4422,6 +5287,19 @@ export class PostDeployVerifier {
     } catch (error) {
       // Boot scan nunca derruba o startup
       console.error('[PostDeployVerifier] Boot scan falhou:', error)
+    }
+  }
+
+  private async resolveExpectedCommitForBatch(batchId: string): Promise<string | null> {
+    try {
+      const [rows] = await this.pool.query<Array<RowDataPacket & { expected_commit?: string | null }>>(
+        `SELECT expected_commit FROM deploy_batches WHERE batch_id = ? LIMIT 1`,
+        [batchId],
+      )
+      const commit = String(rows[0]?.expected_commit ?? '').trim()
+      return commit || null
+    } catch {
+      return null
     }
   }
 
@@ -4921,11 +5799,17 @@ export class PostDeployVerifier {
         const leaseExpired = Number(row.lease_expired ?? 0) === 1
         try {
           let probeResult: PostDeploySessionProbeResult | null = null
+          // task-p2-1385 subtarefa 5: confiança do agente da sonda — 404 sob
+          // agente NÃO-confiável não é morte (incidente deploy-9de38e59: sweeper
+          // descreveu com fallback 'biblioteca-global' sessão viva em
+          // 'programador-senior' → postdeploy_session_died falso).
+          let agentTrusted = true // sem sondagem ⇒ nenhuma sentença de morte por 404
           if (sessionKey && this.rescueConsoleApi) {
-            // R4: precedência canônica — agente REAL da chave vence o registro da tarefa;
-            // tasks[0].agent_id e 'biblioteca-global' só como fallback (chave sem prefixo agent:).
-            const agentId = await this.resolveProbeAgentId(sessionKey, batchId)
-            probeResult = await this.sessionProbeFor().probe({ sessionId: '', sessionKey, agentId })
+            // R4 + confiança: agente REAL da chave vence o registro da tarefa; 404 sob
+            // agente NÃO-confiável não é morte (incidente deploy-9de38e59).
+            const probeAgent = await this.resolveProbeAgentWithTrust(sessionKey, batchId)
+            agentTrusted = probeAgent.trusted
+            probeResult = await this.sessionProbeFor().probe({ sessionId: '', sessionKey, agentId: probeAgent.agentId })
             summary.probed += 1
           }
 
@@ -4957,6 +5841,22 @@ export class PostDeployVerifier {
             } catch (err) {
               console.error(`[PostDeployVerifier] Falha ao resgatar veredito do dono anterior ${executionId}:`, err instanceof Error ? err.message : String(err))
             }
+          }
+
+          // 404 sob agente não-confiável é rebaixado a ausência de evidência (R1):
+          // a lease NÃO é liberada como morte; o próximo ciclo re-decide com o
+          // agente resolvido. Evento auditado para visibilidade da classe.
+          if (PostDeployVerifier.isUntrusted404Death(probeResult, agentTrusted)) {
+            if (batchId) {
+              await this.safeRecord(batchId, 'postdeploy_probe_404_untrusted_agent', {
+                batchId,
+                executionId,
+                sessionKey,
+                motivo: 'sonda_404_sob_agente_nao_confianca',
+              })
+            }
+            summary.kept += 1
+            continue
           }
 
           // (b)/(c): dead sem veredito fecha com bloqueio honesto; done libera
@@ -5011,6 +5911,93 @@ export class PostDeployVerifier {
       this.sessionProbe = createPostDeploySessionProbe({ consoleApi: this.rescueConsoleApi, logger: console })
     }
     return this.sessionProbe
+  }
+
+  /**
+   * Resolve o agente da sonda pós-deploy COM indicação de confiança
+   * (task-p2-1385 subtarefa 5 — causa-raiz do incidente deploy-9de38e59):
+   * a sonda do sweeper descreveu a sessão com o agente fallback
+   * 'biblioteca-global' enquanto a sessão do monitor vivia em
+   * 'programador-senior' → 404 FALSO → sentença postdeploy_session_died.
+   * Regra derivada: `trusted=false` (fallback por falha de carga ou agente
+   * ausente na tarefa) ⇒ um 404 do describe NÃO é morte — é ausência de
+   * evidência sob agente não-confiável (R1: ambiguidade jamais mata). O
+   * próximo ciclo re-decide com o agente resolvido; nenhuma cremação/zumbificação
+   * pode nascer de um describe feito sob agente não-confiável.
+   */
+  private async resolveProbeAgent(batchId: string): Promise<{ agentId: string; trusted: boolean }> {
+    const fallback = 'biblioteca-global'
+    const key = String(batchId ?? '').trim()
+    if (!key) return { agentId: fallback, trusted: false }
+    try {
+      const tasks = await this.loadBatchTasks(key)
+      const agentId = String(tasks[0]?.agent_id ?? '').trim()
+      return agentId ? { agentId, trusted: true } : { agentId: fallback, trusted: false }
+    } catch {
+      return { agentId: fallback, trusted: false }
+    }
+  }
+
+  /** true quando um `dead` vindo de 404 sob agente NÃO-confiável deve ser rebaixado a ausência de evidência. */
+  private static isUntrusted404Death(probeResult: PostDeploySessionProbeResult | null, trusted: boolean): boolean {
+    return probeResult?.status === 'dead' && !trusted && probeResult.reason === 'sessao_inexistente_no_gateway_404'
+  }
+
+  /**
+   * Espera ativa pré-parede (task-p2-1385 subtarefa 5, requisitos 2 e 3).
+   * Sondagem periódica da sessão do monitor via waitForSessionEvolution:
+   *  - `done` ⇒ resgata o veredito pelo caminho canônico (rescueVerdictFromProbe)
+   *    e RETÉM a parede (o trabalho já está pronto);
+   *  - `evolving`/`alive_stagnant` ⇒ RETÉM a parede e REAPLOVEITA a sessão viva
+   *    (a linha segue 'running'; adoção pelas varreduras + watchdog convergem);
+   *  - `dead`/`unknown`/`no_session` ⇒ parede sentenciada (comportamento histórico).
+   * Nunca lança (falha da espera ⇒ parede segue o caminho histórico).
+   */
+  private async holdWallIfSessionAlive(
+    batchId: string,
+    primaryTaskId: string,
+  ): Promise<{ hold: boolean; sessionKey: string; agentId: string; outcome?: SessionEvolutionWaitOutcome }> {
+    const empty = { hold: false, sessionKey: '', agentId: 'biblioteca-global' } as const
+    try {
+      const verification = await this.findVerification(batchId)
+      const sessionKey = String(verification?.monitor_session_key ?? verification?.session_key_expected ?? '').trim()
+      if (!sessionKey) return { ...empty }
+      const { agentId } = await this.resolveProbeAgentWithTrust(sessionKey, batchId)
+      const rawPoll = Number(process.env.MOTOR_POSTDEPLOY_WALL_WAIT_POLL_MS || 60_000)
+      const rawMax = Number(process.env.MOTOR_POSTDEPLOY_WALL_WAIT_MS || 300_000)
+      const { outcome } = await waitForSessionEvolution(sessionKey, agentId, {
+        probe: (key, aid) => this.sessionProbeFor().probe({ sessionId: '', sessionKey: key, agentId: aid }),
+        pollMs: Number.isFinite(rawPoll) && rawPoll > 0 ? rawPoll : 60_000,
+        maxWaitMs: Number.isFinite(rawMax) && rawMax > 0 ? rawMax : 300_000,
+      })
+      if (outcome === 'done') {
+        let rescued = false
+        try {
+          rescued = await this.rescueVerdictFromProbe(batchId, primaryTaskId, sessionKey)
+        } catch {
+          rescued = false
+        }
+        await this.safeRecord(batchId, rescued ? 'postdeploy_wall_avoided_verdict_rescued' : 'postdeploy_wall_withheld_session_done', {
+          batchId,
+          sessionKey,
+          outcome,
+          rescued,
+        })
+        return { hold: true, sessionKey, agentId, outcome }
+      }
+      if (outcome === 'evolving' || outcome === 'alive_stagnant') {
+        await this.safeRecord(batchId, 'postdeploy_wall_withheld_session_alive', {
+          batchId,
+          sessionKey,
+          outcome,
+        })
+        return { hold: true, sessionKey, agentId, outcome }
+      }
+      return { hold: false, sessionKey, agentId, outcome }
+    } catch (error) {
+      console.warn(`[PostDeployVerifier] Espera pré-parede falhou p/ batch ${batchId} (parede segue o caminho histórico):`, error instanceof Error ? error.message : String(error))
+      return { ...empty }
+    }
   }
 
   /** Predicate das varreduras de dono morto — o MESNO WHERE candidato (CAS). */
@@ -5377,29 +6364,26 @@ export class PostDeployVerifier {
   }
 
   /**
-   * Gate pipeline_idle (task-p2-1385/2465): flag reversível SEM deploy,
-   * lida da fonte ÚNICA compartilhada (`postDeployRequiresIdleQuery` /
-   * `POST_DEPLOY_REQUIRE_IDLE_FLAG_KEY` em src/shared/motorIdlePredicate.ts —
-   * o SQL literal da chave vive ONLY lá). Semântica preservada bit-a-bit do
-   * reader histórico: ausente ⇒ LIGADO por default (fail-safe — comportamento
-   * novo é o padrão); false/0/'false'/'0' ⇒ DESLIGADO (comportamento
-   * histórico). Falha de leitura NUNCA trava o claim: assume ligado e segue
-   * para a checagem do predicado canônico.
+   * O pipeline está em repouso para o pós-deploy?
    *
-   * task-p2-1401 subtarefa: delega à fonte ÚNICA compartilhada
-   * (`postDeployRequiresIdleQuery` em src/shared/motorIdlePredicate.ts), que é
-   * também consumida pelo PostDeployYieldReconciler — a mesma decisão vale para
-   * o gate de início E para a lane de pausa do pós-deploy. Sem SQL duplicado.
+   * Consome o RESOLVER ÚNICO `resolvePostDeployGate` (src/shared/
+   * motorIdlePredicate.ts — consolidado 2026-12-31, classe "gate corrigido num
+   * ponto, irmãos esquecidos"), a MESMA fonte canônica que alimenta o card
+   * Pós Deploy do Mapa de agentes (`WorkerActivity.readPostDeployActivity`) e,
+   * por composição da mesma flag+predicado, a lane de pausa do
+   * `PostDeployYieldReconciler`: decisão única entre card e gate. Semântica
+   * preservada bit-a-bit:
+   *   • flag DESLIGADA ⇒ true ('flag_off' — segue sem esperar);
+   *   • ligada + repouso ⇒ true ('idle');
+   *   • ligada + ativo ⇒ false ('pipeline_active' — adiamento
+   *     postdeploy_pipeline_busy handled pelo chamador);
+   *   • erro da consulta canônica ⇒ fail-open true com console.warn (o resolver
+   *     só captura internamente a leitura da flag; o wrapper mantém o fail-open
+   *     deste consumidor).
    */
-  private async postDeployRequiresIdleFlagEnabled(): Promise<boolean> {
-    return sharedPostDeployRequiresIdleQuery(this.pool)
-  }
-
-  /** O pipeline está em repouso para o pós-deploy? Predicado canônico compartilhado com DeployRepository.isMotorIdle(). */
   private async pipelineIsIdleForPostDeploy(): Promise<boolean> {
     try {
-      if (!await this.postDeployRequiresIdleFlagEnabled()) return true // Gate desligado ⇒ comportamento histórico.
-      return await motorIdlePredicateIsMotorIdleQuery(this.pool)
+      return (await resolvePostDeployGate(this.pool)).active
     } catch (error) {
       // Falha na consulta NUNCA trava o claim — comportamento histórico (fail-open), mesmo padrão da lane/sessão gate.
       console.warn('[PostDeployVerifier] Gate pipeline_idle indisponível (falha na consulta):', error instanceof Error ? error.message : String(error))
@@ -5675,9 +6659,72 @@ export class PostDeployVerifier {
     }
   }
 
+  /**
+   * Identificador de tarefa REAL para eventos pós-deploy (subtarefa — correção
+   * pós-deploy postdeploy_lane_stuck/lane_full). O `MySqlTaskEventRecorder`
+   * casa o taskId por `external_id` (ou id numérico) em `tarefas`; o prefixo
+   * `'batch:'` NUNCA casa com nenhuma linha e o INSERT...SELECT gravava 0 linhas
+   * SEM lançar erro — os eventos da lane eram descartados silenciosamente.
+   *
+   * Duas camadas (mesma forma canônica do padrão L~2012 e de DeployRepository:
+   * `SELECT ... FROM deploy_requests dr INNER JOIN tarefas t ON t.id=dr.tarefa_id
+   * WHERE dr.batch_id=?`):
+   * (1) `message.taskId` presente E numérico → usado direto (casa com
+   *     `tarefas.external_id OR CAST(id AS CHAR)` no MySqlTaskEventRecorder);
+   *     taskId não-numérico NÃO é aceito na camada 1 — se fosse um id externo
+   *     que não casa com a tarefa real do batch, o INSERT...SELECT gravaria 0
+   *     linhas silenciosamente, exatamente o defeito corrigido aqui. Ele cai no
+   *     fallback; só quando nada resolver vira identificador final;
+   * (2) senão, consulta `deploy_requests INNER JOIN tarefas ON t.id=dr.tarefa_id
+   *     WHERE dr.batch_id=?` para achar a tarefa REAL do lote (COALESCE igual ao
+   *     BATCH_TASKS_SQL); apenas se nada resolver mantém-se o identificador
+   *     anterior (`batch:<id>`, fail-open: auditoria nunca derruba nem engana o
+   *     fluxo principal).
+   */
+  private async resolveLaneEventTaskId(batchId: string, message?: QueueMessage): Promise<string> {
+    const fromMessage = String(message?.taskId ?? '').trim()
+    if (/^\d+$/.test(fromMessage)) return fromMessage
+    try {
+      const [rows] = await this.pool.query<Array<RowDataPacket & { task_external_id: string | null }>>(
+        `SELECT COALESCE(NULLIF(t.external_id,''), CAST(t.id AS CHAR)) AS task_external_id
+           FROM deploy_requests dr
+           JOIN tarefas t ON t.id = dr.tarefa_id
+          WHERE dr.batch_id = ?
+          ORDER BY dr.id
+          LIMIT 1`,
+        [batchId],
+      )
+      const resolved = rows[0]?.task_external_id != null ? String(rows[0].task_external_id) : ''
+      if (resolved !== '') return resolved
+    } catch (error) {
+      console.warn('[PostDeployVerifier] Falha ao resolver tarefa do batch para evento da lane (fail-open):', error instanceof Error ? error.message : String(error))
+    }
+    // Fail-open histórico: identificador antigo — nunca lança.
+    return `batch:${batchId}`
+  }
+
   private async safeRecord(batchId: string, evento: string, payload: Record<string, unknown>): Promise<void> {
     try {
       await this.events.record(`batch:${batchId}`, evento, 'motor', payload)
+    } catch {
+      // Auditoria nunca derruba o fluxo principal
+    }
+  }
+
+  /**
+   * Variante de `safeRecord` com resolução de tarefa real (eventos da lane:
+   * postdeploy_lane_full / postdeploy_lane_stuck). Mantém a semântica fail-open
+   * idêntica — qualquer falha na resolução ou no sink é engolida aqui.
+   */
+  private async safeRecordLaneEvent(
+    message: QueueMessage,
+    batchId: string,
+    evento: string,
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    try {
+      const taskId = await this.resolveLaneEventTaskId(batchId, message)
+      await this.events.record(taskId, evento, 'motor', payload)
     } catch {
       // Auditoria nunca derruba o fluxo principal
     }
@@ -5690,10 +6737,36 @@ export class PostDeployVerifier {
     message: QueueMessage,
     extra: Record<string, unknown>,
   ): Promise<void> {
-    const operationId = randomUUID()
+    // ⚠️ UNIQUE(operation_id, sequence) + INSERT IGNORE no MySqlOperationLogger:
+    // quando o chamador REUSA o operationId da operação (received seq 1 →
+    // completed/failed/decision), sequence hardcoded 1 colide e a segunda
+    // entrada é SILENCIOSAMENTE descartada — era o que sumia com o log
+    // 'completed' do encerramento MANUAL (reasonCode
+    // manual_deploy_verification_required) e com os demais fechamentos de
+    // operação. Padrão da casa (TestGateConsumer/DeployConsumer): entradas da
+    // MESMA operação têm sequence crescente. Aqui o próximo sequence é
+    // derivado do banco só no reuso; UUID novo mantém sequence 1 sem consulta.
+    const reusedOperationId = typeof extra.operationId === 'string' && extra.operationId
+      ? extra.operationId
+      : null
+    const operationId = reusedOperationId ?? randomUUID()
+    let sequence = 1
+    if (reusedOperationId) {
+      try {
+        const [rows] = await this.pool.query<Array<RowDataPacket & { next_sequence?: number | string }>>(
+          `SELECT COALESCE(MAX(sequence), 0) + 1 AS next_sequence FROM motor_operation_log WHERE operation_id = ?`,
+          [reusedOperationId],
+        )
+        const next = Number(rows[0]?.next_sequence)
+        if (Number.isFinite(next) && next >= 1) sequence = next
+      } catch {
+        // Fail-open de auditoria: leitura falhou ⇒ mantém sequence 1
+        // (comportamento histórico); o fluxo operacional nunca trava por log.
+      }
+    }
     await this.logger?.append({
       operationId,
-      sequence: 1,
+      sequence,
       phase,
       outcome,
       messageId: message.messageId,
@@ -5704,6 +6777,146 @@ export class PostDeployVerifier {
       batchId,
       ...(extra as any),
     })
+  }
+
+  /**
+   * Decide progresso/estagnação para um batch candidato — consumido pelo PostDeploySessionWatchdog.
+   * Regras herdadas da classe R1 (ambiguidade jamais mata):
+   * - sessão ALIVE com fingerprint NOVO ⇒ 'progress' (renova heartbeat);
+   * - sessão ALIVE SEM sinal novo ou mesmo fingerprint por >= threshold ciclos ⇒ 'stagnant_restart';
+   * - dead/done/unknown/no-console ⇒ 'noop' (outros mecanismos cuidam: veredito, resgate órfão,
+   *   gate de lane; o watchdog não decide morte nem inventa progresso).
+   */
+  async evaluateWatchdogStagnation(batchId: string, nowMs: number): Promise<WatchdogDecision> {
+    const key = String(batchId ?? '').trim()
+    if (!key) return { action: 'noop', reason: 'batch_id_vazio' }
+
+    let row: (RowDataPacket & { session_key: string | null }) | undefined
+    try {
+      const [rows] = await this.pool.query<Array<RowDataPacket & { batch_id: string; pv_status: string; session_key: string | null }>>(
+        `SELECT pv.batch_id,
+                pv.status AS pv_status,
+                COALESCE(NULLIF(pv.monitor_session_key, ''), NULLIF(pv.session_key_expected, '')) AS session_key
+           FROM motor_postdeploy_verifications pv
+          WHERE pv.batch_id = ? AND pv.status = 'running'`,
+        [key],
+      )
+      row = Array.isArray(rows) ? rows[0] : undefined
+    } catch (error) {
+      console.warn(`[PostDeployVerifier] Watchdog — falha ao ler verificação ${key}:`, error instanceof Error ? error.message : String(error))
+      return { action: 'noop', reason: 'leitura_falhou' }
+    }
+    const sessionKey = String(row?.session_key ?? '').trim()
+    if (!row || !sessionKey) return { action: 'noop', reason: 'verificacao_inexistente_ou_sem_sessao' }
+
+    const agentId = await this.resolveProbeAgentId(sessionKey, key)
+
+    let probeResult: PostDeploySessionProbeResult | null = null
+    try {
+      probeResult = await this.sessionProbeFor().probe({ sessionId: '', sessionKey, agentId })
+    } catch {
+      return { action: 'noop', reason: 'sonda_indisponivel' }
+    }
+
+    const state = this.watchdogStagnationState.get(key) ?? { lastFingerprint: null, cyclesWithoutChange: 0, lastObservedAtMs: nowMs }
+
+    if (probeResult?.status === 'alive') {
+      const fp = typeof probeResult.activityFingerprint === 'string' && probeResult.activityFingerprint.length > 0
+        ? probeResult.activityFingerprint
+        : null
+      if (fp !== null && fp !== state.lastFingerprint) {
+        this.watchdogStagnationState.set(key, { lastFingerprint: fp, cyclesWithoutChange: 0, lastObservedAtMs: nowMs })
+        return { action: 'progress', reason: `fingerprint_mudou(${String(state.lastFingerprint ?? '').slice(0, 8)}→${fp.slice(0, 8)})` }
+      }
+      const nextCount = state.cyclesWithoutChange + 1
+      this.watchdogStagnationState.set(key, { lastFingerprint: state.lastFingerprint, cyclesWithoutChange: nextCount, lastObservedAtMs: nowMs })
+      if (nextCount >= this.watchdogStagnantThreshold) {
+        return { action: 'stagnant_restart', reason: `sessao_alive_sem_progresso_${nextCount}_ciclos`, consecutiveCyclesWithoutChange: nextCount }
+      }
+      return { action: 'noop', reason: `aguardando_threshold(${nextCount}/${this.watchdogStagnantThreshold})` }
+    }
+
+    // dead/done/unknown/no-console ⇒ no-op determinístico. Limpa estado para não contaminar um futuro retry do mesmo batch.
+    this.watchdogStagnationState.delete(key)
+    return { action: 'noop', reason: probeResult ? `status_${probeResult.status}` : 'sonda_nula' }
+  }
+
+  /**
+   * Restart por estagnação — primitiva canônica completa:
+   * 1. abort best-effort da sessão estagnada no Console;
+   * 2. purga leases órfãs do batch (prefixo exato);
+   * 3. CAS re-pend com retry_count+1 via cremateOrTerminalizeClaim ('cremated') ou terminal failed;
+   * 4. reemissão DEPLOY_BATCH_SUCCEEDED {retry:true} ancorada em postdeployWatchdogCorrelationAnchor(batchId)+epoch;
+   * 5. evento postdeploy_watchdog_stagnant_restart + linha no operation_log.
+   */
+  async restartStagnatedPostDeployBatch(
+    batchId: string,
+    decision: WatchdogDecision,
+  ): Promise<'restarted' | 'skipped'> {
+    const key = String(batchId ?? '').trim()
+    if (!key) return 'skipped'
+
+    // Abort best-effort da sessão estagnada antes de qualquer transição (mesmo contrato do yield).
+    try {
+      const [rows] = await this.pool.query<Array<RowDataPacket & { session_key: string | null }>>(
+        `SELECT COALESCE(NULLIF(monitor_session_key,''), NULLIF(session_key_expected,'')) AS session_key
+           FROM motor_postdeploy_verifications
+          WHERE batch_id = ? AND status = 'running'`,
+        [key],
+      )
+      const sessionKey = Array.isArray(rows) && rows[0]?.session_key ? String(rows[0].session_key).trim() : ''
+      // task-p2-1385 subtarefa 5: mesma resolução com confiança dos irmãos (regra dos caminhos irmãos).
+      const agentId = sessionKey ? await this.resolveProbeAgentId(sessionKey, key) : ''
+      // Mesmo padrão tipado do caminho irmão do yield (~L6044): contrato opcional via cast estrutural.
+      const consoleApi = this.rescueConsoleApi as { abortSession?: AnalystConsole['abortSession'] } | null
+      if (sessionKey && consoleApi?.abortSession) {
+        await consoleApi.abortSession({ sessionId: '', sessionKey, agentId })
+      }
+    } catch {
+      // abort é best-effort; o re-pend acontece mesmo sem ele.
+    }
+
+    // 1+2. Purga + CAS cremação/re-pend na primitiva canônica existente.
+    await this.purgeStaleMonitorLeases(key)
+    const cremationOutcome = await this.cremateOrTerminalizeClaim(key)
+    if (cremationOutcome !== 'cremated') return 'skipped' // terminal/skipped ⇒ outro dono já resolveu ou cota esgotou — nada a fazer aqui.
+
+    // 3. Reemissão outbox ancorada no watchdog + histerese temporal da subtarefa 4.
+    const nowMs = Date.now()
+    const requeueAtMs = nowMs + this.yieldRequeueDelayMs
+    let primaryTaskId = key
+    try { const tasks = await this.loadBatchTasks(key); primaryTaskId = String(tasks[0]?.task_id ?? '').trim() || key } catch { /* fallback para a chave do batch — best-effort */ }
+    const retryMessage = createQueueMessage({
+      type: 'DEPLOY_BATCH_SUCCEEDED',
+      taskId: primaryTaskId,
+      executionId: boundedPostdeployId(`postdeploy-watchdog-${key}-${nowMs}`),
+      correlationId: `${postdeployWatchdogCorrelationAnchor(key)}${nowMs}`,
+      causationId: undefined,
+      timestamp: new Date(requeueAtMs).toISOString(),
+      payload: { batchId: key, retry: true },
+    })
+    try {
+      await this.insertRetryOutbox(this.pool, retryMessage, { respectMessageTimestamp: true })
+    } catch (error) {
+      console.error(`[PostDeployVerifier] Watchdog — falha ao re-enfileirar ${key}:`, error instanceof Error ? error.message : String(error))
+      // Mesmo se a reemissão falhar, o re-pend já ocorreu; não há rollback seguro.
+    }
+
+    // 4. Auditoria completa.
+    await this.safeRecord(key, 'postdeploy_watchdog_stagnant_restart', {
+      batchId: key,
+      decisionReason: decision.reason ?? '(sem motivo)',
+      consecutiveCyclesWithoutChange: decision.consecutiveCyclesWithoutChange ?? null,
+      cremationOutcome,
+      requeuedWithTimestamp: new Date(requeueAtMs).toISOString(),
+    })
+    await this.logOperation(key, 'decision', 'executed', retryMessage, {
+      reasonCode: 'postdeploy_watchdog_stagnant_restart',
+      result: { batchId: key, decisionReason: decision.reason ?? null, consecutiveCyclesWithoutChange: decision.consecutiveCyclesWithoutChange ?? null },
+    })
+
+    this.watchdogStagnationState.delete(key)
+    return 'restarted'
   }
 
   private async logError(reasonCode: string, message: QueueMessage): Promise<void> {

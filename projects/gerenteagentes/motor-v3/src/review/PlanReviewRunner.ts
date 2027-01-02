@@ -542,7 +542,10 @@ export class PlanReviewRunner {
     // (falhas anteriores à resolução devolvem null, nunca um id inexistente).
     const startedAtMs = this.now()
     let attemptsMade = 0
-    const taskIdNum = Number(input.taskId)
+    // Resolve `external_id ?? id` uma única vez no início de run() (mesmo critério
+    // de `MySqlTaskCoordinatorRepository.acquireAnalysisLease`) e propaga o id
+    // numérico para lease, persistCapacityWait e clearCapacityWaitQuiet.
+    const taskIdNum = await this.resolveNumericTaskId(input.taskId)
 
     // (d) Prompt: SEM fallback silencioso. `prompt_configuration_missing` é erro de
     // configuração → falha definitiva do revisor (fail-open: tarefa segue com o
@@ -559,6 +562,9 @@ export class PlanReviewRunner {
       }
     } catch (error) {
       // Falha ANTES da resolução do prompt → promptExecutionId permanece null.
+      // Limpa resíduo de espera persistido por execução anterior que morreu
+      // (restart do processo): fail-open best-effort antes de devolver skipped.
+      await this.clearCapacityWaitQuiet(taskIdNum)
       return this.skipped('configuration', null, asError(error).message, null, null, null, attemptsMade,
         Math.max(0, Math.round(this.now() - startedAtMs)), null)
     }
@@ -568,10 +574,14 @@ export class PlanReviewRunner {
     try {
       chain = await this.loadMonitorChain(input.projectSlug)
     } catch (error) {
+      // Pré-loop: limpa wait residual de execução anterior morta antes de devolver.
+      await this.clearCapacityWaitQuiet(taskIdNum)
       return this.skipped('technical_failure', null, `cadeia MONITOR ilegível: ${asError(error).message}`, null, null, null, attemptsMade,
         Math.max(0, Math.round(this.now() - startedAtMs)), promptExecutionId)
     }
     if (chain.length === 0) {
+      // Pré-loop: limpa wait residual de execução anterior morta antes de devolver.
+      await this.clearCapacityWaitQuiet(taskIdNum)
       return this.skipped('configuration', null, 'Cadeia MONITOR vazia ou integralmente em cooldown', null, null, null, attemptsMade,
         Math.max(0, Math.round(this.now() - startedAtMs)), promptExecutionId)
     }
@@ -614,16 +624,21 @@ export class PlanReviewRunner {
         let sessionProvider: string | null = derivePairProvider(fallbackPair)
         let gateRan = false
         if (this.capacityPort) {
-          const waited = await this.acquirePlanReviewCapacity(chainPairs, input)
+          const waited = await this.acquirePlanReviewCapacity(chainPairs, input, taskIdNum)
           if (waited.kind === 'exhausted') {
-            // Espera durável (sem consumir tentativa de subtarefa): facts gravados
-            // dentro do loop; o reconciler (retomada level-triggered) relê os facts
-            // e reexecuta run() com o mesmo executionId quando a cota liberar.
+            // Teto estourado (fail-open): o TaskCoordinator materializa o plano do
+            // analista em seguida, então limpa qualquer espera durável desta fase
+            // para não deixar `capacity_wait_phase='plan_review'` órfão.
+            await this.clearCapacityWaitQuiet(taskIdNum)
             return this.skipped('capacity_wait', lastFailure, PLAN_REVIEW_CAPACITY_WAIT_REASON,
               lastPair?.model ?? null, lastPair?.provider ?? waited.provider ?? null, lastSessionKey, attemptsMade,
               Math.max(0, Math.round(this.now() - startedAtMs)), promptExecutionId)
           }
           if (waited.kind === 'selected' && waited.model !== '') {
+            // Vaga adquirida: marca que o gate rodou nesta tentativa. A limpeza do
+            // waiter acontece logo antes da sessão revisora (com o lease já em
+            // mãos), eliminando a janela de wait órfão durante os ~10 min do
+            // tryReview — ver comentário no ramo `gateRan` antes de withPlanReviewLease.
             gateRan = true
             sessionModel = waited.model
             sessionProvider = waited.provider
@@ -649,11 +664,21 @@ export class PlanReviewRunner {
         lastPair = { model: sessionModel, provider: sessionProvider }
         ranAnyModel = true
 
+        // Gate selecionou par para esta tentativa → a espera durável desta fase
+        // deixou de existir. Limpa ANTES de iniciar a sessão (withPlanReviewLease/
+        // tryReview) para não pendurar wait órfão durante toda a execução (~10 min,
+        // com cycles de 60s do OrphanCapacityQueueReconciler tornando a tarefa
+        // elegível a wake prematuro com capacity_wait_retry_at=NULL). Best-effort:
+        // sem wait ativo é no-op por affectedRows=0 (guarda pelo reason_code).
+        if (gateRan) {
+          await this.clearCapacityWaitQuiet(taskIdNum)
+        }
+
         // (e/f) Sessão + parsing + correção, sob lease phase='plan_review'.
         const leaseExecutionId = `plan-review-${input.taskId}-${input.executionId}-a${attemptsMade}`
         let result: PlanReviewAttemptResult | null = null
         try {
-          result = await this.withPlanReviewLease(leaseExecutionId, input, sessionModel, sessionProvider, gateRan, () =>
+          result = await this.withPlanReviewLease(leaseExecutionId, taskIdNum, input, sessionModel, sessionProvider, gateRan, () =>
             this.tryReview(input, prompt, sessionModel, sessionProvider, attempt))
         } catch (error) {
           const err = asError(error)
@@ -693,6 +718,7 @@ export class PlanReviewRunner {
           // consumida e cascata modelo-a-modelo igual à dos runners atuais
           // (cooldown ao esgotar o modelo).
           if (isBudgetFailureSignature(lastFailure)) {
+            await this.clearCapacityWaitQuiet(taskIdNum)
             this.signal(PLAN_REVIEW_SKIPPED_SIGNATURE, {
               taskId: String(input.taskId), projectSlug: input.projectSlug, reason: 'technical_failure',
               failure: lastFailure, model: normalizeModelName(sessionModel), provider: sessionProvider,
@@ -715,6 +741,7 @@ export class PlanReviewRunner {
           // queimaria a cadeia sem atacar a causa. Fail-open sem cooldown.
           lastError = `resposta do revisor de plano fora do contrato: ${result.issues.map(i => i.message).join(' | ').slice(0, 300)}`
           if (result.sessionKey) lastSessionKey = result.sessionKey
+          await this.clearCapacityWaitQuiet(taskIdNum)
           this.signal(PLAN_REVIEW_SKIPPED_SIGNATURE, {
             taskId: String(input.taskId), projectSlug: input.projectSlug, reason: 'invalid_response',
             model: normalizeModelName(sessionModel), provider: sessionProvider, issues: result.issues.length,
@@ -744,6 +771,7 @@ export class PlanReviewRunner {
     const reason: PlanReviewSkipReason = unresolvedSeen && ranAnyModel === false
       ? 'configuration'
       : 'technical_failure'
+    await this.clearCapacityWaitQuiet(taskIdNum)
     this.signal(PLAN_REVIEW_SKIPPED_SIGNATURE, {
       taskId: String(input.taskId), projectSlug: input.projectSlug, chain: fullChain,
       modelsTried, attemptsMade, reason, error: lastError, failure: lastFailure,
@@ -796,15 +824,42 @@ export class PlanReviewRunner {
    * `capacity_wait_*` (phase 'plan_review', reason 'plan_review_capacity_wait');
    * teto estourado → `exhausted` (fail-open, sem consumir tentativa de subtarefa).
    */
+  private async resolveNumericTaskId(rawTaskId: number | string): Promise<number | null> {
+    if (typeof rawTaskId === 'number' && Number.isFinite(rawTaskId)) {
+      return rawTaskId
+    }
+    const key = String(rawTaskId).trim()
+    if (!key) return null
+    try {
+      const [rows] = await this.db.query(
+        'SELECT id FROM tarefas WHERE external_id = ? OR CAST(id AS CHAR) = ? LIMIT 1',
+        [key, key],
+      ) as [unknown, unknown]
+      const list = Array.isArray(rows) ? rows as Array<Record<string, unknown>> : []
+      const resolved = Number(list[0]?.id)
+      if (Number.isFinite(resolved)) return resolved
+    } catch (error) {
+      console.warn(JSON.stringify({
+        event: 'plan_review_task_id_resolve_failed', phase: PLAN_REVIEW_LEASE_PHASE,
+        taskId: key, error: error instanceof Error ? error.message : String(error),
+      }))
+    }
+    if (/^\d+$/.test(key)) {
+      const parsed = Number(key)
+      if (Number.isFinite(parsed)) return parsed
+    }
+    return null
+  }
+
   private async acquirePlanReviewCapacity(
     chain: ProviderChainPair[],
     input: PlanReviewRunInput,
+    taskIdNum: number | null,
   ): Promise<
     | { kind: 'selected'; model: string; provider: string; unresolved?: boolean }
     | { kind: 'exhausted'; provider: string | null; scope?: 'provider' | 'project' }
   > {
     const deadline = this.now() + this.capacityWaitCeilingMs
-    const taskIdNum = Number(input.taskId)
     let saturatedProvider: string | null = null
     let projectSlotLogged = false
     for (;;) {
@@ -838,7 +893,6 @@ export class PlanReviewRunner {
       // defer_chain: nada despacha por provider — roda sem lease (fail-open D2).
       if (selection.kind !== 'provider_limit') return { kind: 'selected', model: '', provider: '' }
       if (this.now() >= deadline) {
-        await this.persistCapacityWait(taskIdNum, 'provider', saturatedProvider)
         return { kind: 'exhausted', provider: saturatedProvider }
       }
       await this.persistCapacityWait(taskIdNum, 'provider', saturatedProvider)
@@ -879,8 +933,8 @@ export class PlanReviewRunner {
   }
 
   /** Grava/renova o waiter de capacidade durável (best-effort — falha nunca altera o outcome). */
-  private async persistCapacityWait(taskIdNum: number, scope: 'provider' | 'project', provider: string | null): Promise<void> {
-    if (!Number.isFinite(taskIdNum)) return
+  private async persistCapacityWait(taskIdNum: number | null, scope: 'provider' | 'project', provider: string | null): Promise<void> {
+    if (taskIdNum === null || !Number.isFinite(taskIdNum)) return
     try {
       await this.db.query(PLAN_REVIEW_CAPACITY_WAIT_PERSIST_SQL, [
         PLAN_REVIEW_CAPACITY_WAIT_REASON, PLAN_REVIEW_CAPACITY_WAIT_REASON, PLAN_REVIEW_CAPACITY_WAIT_REASON,
@@ -893,8 +947,8 @@ export class PlanReviewRunner {
   }
 
   /** Limpa o waiter quando a revisão produziu plano (guarda pelo reason_code). */
-  private async clearCapacityWaitQuiet(taskIdNum: number): Promise<void> {
-    if (!Number.isFinite(taskIdNum)) return
+  private async clearCapacityWaitQuiet(taskIdNum: number | null): Promise<void> {
+    if (taskIdNum === null || !Number.isFinite(taskIdNum)) return
     try {
       await this.db.query(PLAN_REVIEW_CAPACITY_WAIT_CLEAR_SQL, [taskIdNum, PLAN_REVIEW_CAPACITY_WAIT_REASON])
     } catch { /* best-effort */ }
@@ -903,6 +957,7 @@ export class PlanReviewRunner {
   /** Executa `run` sob lease phase='plan_review' (register/heartbeat TTL/3/release pelo caller). */
   private async withPlanReviewLease<R>(
     executionId: string,
+    taskIdNum: number | null,
     input: PlanReviewRunInput,
     model: string,
     provider: string | null,
@@ -915,9 +970,16 @@ export class PlanReviewRunner {
     if (!gateRan || !model || !provider) {
       return await run()
     }
+    if (taskIdNum === null || !Number.isFinite(taskIdNum)) {
+      console.warn(JSON.stringify({
+        event: 'plan_review_lease_register_failed', phase: PLAN_REVIEW_LEASE_PHASE, executionId,
+        error: `tarefa_id não resolvido para taskId=${String(input.taskId)}`,
+      }))
+      return await run()
+    }
     try {
       await registerPlanReviewLease(this.db, {
-        executionId, tarefaId: input.taskId, ttlMs: this.leaseTtlMs, model, provider,
+        executionId, tarefaId: taskIdNum, ttlMs: this.leaseTtlMs, model, provider,
       })
     } catch (error) {
       console.warn(JSON.stringify({

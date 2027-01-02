@@ -9,6 +9,8 @@ import {
   ParseIntPipe,
   UseGuards,
   Inject,
+  Headers,
+  Logger,
   BadRequestException,
 } from '@nestjs/common';
 import { JwtAuthGuard } from '../../../apps/api/src/common/guards/jwt-auth.guard';
@@ -434,6 +436,22 @@ export class GerenteAgentesController {
     return this.service.retomarMonitor();
   }
 
+  /**
+   * task-p2-1429 (subtarefa 3): re-verificação OFICIAL de setup por projeto —
+   * sanar estados 'failed' heredados SEM SQL manual, re-executando o fluxo
+   * canônico de conclusão (validateSetupCompletion ciente de standalone/
+   * deploy_kind). Idempotente: nunca rebaixa projeto já 'verified'.
+   */
+  @Post('projetos/:id/setup/reverify')
+  @Roles('admin', 'gerente', 'operador')
+  reverifySetup(
+    @CurrentProject() projeto: ProjetoResumo,
+    @CurrentUser() usuario: UsuarioAutenticado,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.service.reverifyProjectSetup(projeto, id, usuario.email || usuario.username || String(usuario.id));
+  }
+
   @Post('tarefas/:id/unlock')
   @Roles('admin', 'gerente', 'operador')
   desbloquearTarefa(
@@ -747,14 +765,16 @@ export class GerenteAgentesController {
   }
 
   /**
-   * Rodadas/opiniões da revisão pós-subtarefa (task-p2-1379 correção
-   * pós-deploy): GET .../subtarefas/:seq/verificacao — MESMO guard de auth
-   * das rotas irmãs (classe com JwtAuthGuard + ProjectScopeGuard + RolesGuard;
-   * sem @Roles adicionais, como .../sessao). Sem reviews ⇒ []; tarefa ou
-   * subtarefa inexistente ⇒ 404.
+   * GET tarefas/:id/subtarefas/:seq/verificacao — rodadas/opiniões da revisão
+   * pós-subtarefa (`motor_subtask_reviews`) para o botão "resultado da
+   * verificação" (task-p2-1379, subtarefa 1). Rota de leitura da mesma família
+   * da irmã `sessao`: mesmos guards do @Controller (JwtAuthGuard,
+   * ProjectScopeGuard, RolesGuard), sem @Roles extra. Subtarefa nunca
+   * verificada/inexistente ⇒ 200 com array vazio (o service nunca lança 404
+   * aqui).
    */
   @Get('tarefas/:id/subtarefas/:seq/verificacao')
-  verificacaoSubtarefa(
+  verificarSubtarefa(
     @CurrentProject() projeto: ProjetoResumo,
     @Param('id', ParseIntPipe) id: number,
     @Param('seq', ParseIntPipe) seq: number,
@@ -1040,9 +1060,30 @@ export class GerenteAgentesController {
   setPlanReviewConfig(
     @Param('projectKey') projectKey: string,
     @Body() body: { planReviewEnabled?: unknown },
+    @Headers('content-type') contentType?: string,
   ) {
-    if (!body || typeof body !== 'object' || !('planReviewEnabled' in body)) {
-      throw new BadRequestException('Body inválido — esperado { planReviewEnabled: boolean }');
+    if (!body || typeof body !== 'object' || Array.isArray(body) || !('planReviewEnabled' in body)) {
+      const recebido =
+        body === undefined || body === null
+          ? 'vazio'
+          : Array.isArray(body)
+            ? 'array'
+            : typeof body !== 'object'
+              ? `tipo=${typeof body}`
+              : (() => {
+                  const keys = Object.keys(body);
+                  return keys.length === 0 ? 'vazio' : `keys=[${keys.join(',')}]`;
+                })();
+      const hasJsonContentType =
+        typeof contentType === 'string' && contentType.toLowerCase().includes('application/json');
+      const warnMsg = `PUT plan-review-config rejeitado projectKey=${projectKey} recebido=${recebido} jsonContentType=${hasJsonContentType}`.slice(
+        0,
+        200,
+      );
+      Logger.warn(warnMsg, GerenteAgentesController.name);
+      throw new BadRequestException(
+        `Body inválido — esperado { planReviewEnabled: boolean }; recebido: ${recebido}`,
+      );
     }
     return this.service.setPlanReviewConfig(this.projectKeyOuErro(projectKey), body.planReviewEnabled);
   }
@@ -1087,10 +1128,15 @@ export class GerenteAgentesController {
     // Retorna o cache do poller (tarefas agrupadas por status)
     const tasks = this.poller.getTasksByStatus();
     const timestamp = this.poller.getLastTimestamp();
+    // task-p2-1422 (subtarefa 2): honestidade da fila aditivamente ao contrato —
+    // campos existentes intactos; snapshot vazio quando o motor não os envia.
+    const orphanRunningSnapshot = this.poller.getOrphanRunningSnapshot?.()
+      ?? { orphanRunningQueue: [], orphanRunningCount: 0, runningStateQueue: [], runningStateCounts: null };
     return {
       tasks,
       timestamp,
       projetoId: projeto.id,
+      ...orphanRunningSnapshot,
     };
   }
 

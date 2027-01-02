@@ -58,6 +58,8 @@ export interface DevelopmentSessionRecoveryConfig {
   budgetResumeLimit?: number
   maxNoProgressTouches?: number
   noProgressAlertThreshold?: number
+  /** TTL (ms) da lease DEV re-adotada quando running sem lease mas sessão viva. */
+  leaseTtlMs?: number
   taskEvents?: TaskEventSink
   /**
    * D2 (subtarefa 2151): ponte do catálogo governado para o esgotamento de
@@ -143,6 +145,7 @@ export class DevelopmentSessionRecoveryReconciler {
   private readonly budgetResumeLimit: number
   private readonly maxNoProgressTouches: number
   private readonly noProgressAlertThreshold: number
+  private readonly leaseTtlMs: number
   private timer: NodeJS.Timeout | null = null
 
   constructor(
@@ -164,6 +167,7 @@ export class DevelopmentSessionRecoveryReconciler {
       this.maxNoProgressTouches,
       Math.max(1, Math.floor(config.noProgressAlertThreshold ?? 5)),
     )
+    this.leaseTtlMs = Math.max(10_000, Math.floor(config.leaseTtlMs ?? Number(process.env.MOTOR_DEVELOPMENT_LEASE_TTL_MS || 120_000)))
   }
 
   start(): void {
@@ -345,6 +349,7 @@ export class DevelopmentSessionRecoveryReconciler {
           reason: 'lane_busy',
         })
       }
+      await this.readoptDevelopmentLease(row, taskId, 'lane_busy')
       await this.resetNoProgress(row.session_id)
       await this.touch(row.session_id)
       return
@@ -352,15 +357,17 @@ export class DevelopmentSessionRecoveryReconciler {
     if (!status.isComplete && !status.isFailed) {
       if (currentFp !== undefined) this.lastObservedFingerprints.set(row.session_id, currentFp)
       if (explicitNewActivity === true || fingerprintProgressed) {
+        const reason = explicitNewActivity === true ? 'explicit_new_activity' : 'fingerprint_progressed'
         this.wallFingerprints.delete(row.session_id)
         if (row.last_failure_signature) {
           await this.record(taskId, 'development_session_activity_cleared_wall', {
             sessionId: row.session_id,
             subtaskId: row.subtarefa_id,
             clearedSignature: row.last_failure_signature,
-            reason: explicitNewActivity === true ? 'explicit_new_activity' : 'fingerprint_progressed',
+            reason,
           })
         }
+        await this.readoptDevelopmentLease(row, taskId, reason)
         await this.resetNoProgress(row.session_id)
         await this.touch(row.session_id)
         return
@@ -904,6 +911,35 @@ export class DevelopmentSessionRecoveryReconciler {
         this.errorMessage(error),
       )
     }
+  }
+
+  /**
+   * Re-adota a lease DEV em `motor_active_executions` quando a subtarefa está
+   * `running` sem lease viva, mas a sessão OpenClaw segue ativa com progresso
+   * real (caso pós-swap blue-green / tarefa 1410, subtarefa 2515).
+   * Não altera nada quando `development_lease_alive` já é verdadeiro.
+   */
+  private async readoptDevelopmentLease(row: RecoveryRow, taskId: string, reason: string): Promise<void> {
+    if (row.subtask_status !== 'running' || Boolean(row.development_lease_alive)) return
+    if (!row.execution_id || typeof this.repository.registerDevelopmentLease !== 'function') return
+    await this.repository.registerDevelopmentLease({
+      executionId: String(row.execution_id),
+      taskDatabaseId: Number(row.tarefa_id),
+      subtaskId: Number(row.subtarefa_id),
+      ttlMs: this.leaseTtlMs,
+      model: row.model ?? null,
+      provider: row.subtask_provider ?? null,
+    })
+    await this.record(taskId, 'development_lease_readopted', {
+      sessionId: row.session_id,
+      subtaskId: row.subtarefa_id,
+      executionId: row.execution_id,
+      sessionKey: row.session_key,
+      runtimeSessionId: row.runtime_session_id,
+      model: row.model ?? null,
+      provider: row.subtask_provider ?? null,
+      reason,
+    })
   }
 
   private async touch(sessionId: number): Promise<void> {

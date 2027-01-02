@@ -196,6 +196,27 @@ export class BaselinePreflightRecovery {
       execution.baseBranch,
     )
     if (!integrationCommit) return { success: false, error: 'Monitor informou conclusão, mas não produziu correção na integração' }
+    // Bloqueio 5466/s2605 (subtarefa 3 — invariante de baseline limpo no handoff):
+    // `persistBaselineCorrection` commita `git add -A`, mas nada garante que o
+    // worktree ficou limpo — uma sessão baseline_fix concorrente (ou escrita
+    // tardia) pode ter sujo o tree ENTRE o add e a re-leitura, e o gate a seguir
+    // rodaria sobre a working tree carimbando `integrationCommit` como verde
+    // (a classe do test_run 3798). Verificação barata pós-commit: sujeira →
+    // recusa acionável, nunca falso verde. Limpo (caso canônico: o commit do
+    // corrigendo absorveu tudo) → fluxo idêntico ao histórico.
+    const postCommitStatus = await this.worktreeStatusAfterCorrection(integration.integrationPath)
+    if (postCommitStatus.dirty) {
+      const preview = postCommitStatus.entries.slice(0, 8).join(', ')
+      return {
+        success: false,
+        integrationCommit,
+        error: 'baseline_refused_dirty_integration_worktree: após o commit da correção, o worktree de integração '
+          + `(${integration.integrationPath}) ainda contém ${postCommitStatus.entries.length} arquivo(s) sujo(s) `
+          + `(${preview || 'listagem indisponível'}) fora do commit ${integrationCommit}. O baseline pós-handoff foi `
+          + 'recusado para não gravar test_run verde sobre working tree suja. Ação: confirmar se a sessão baseline_fix '
+          + 'está viva (o reconciliador conduz nova persistência) ou descartar a sujeira órfã, depois resolver o bloqueio.',
+      }
+    }
     const baseline = await this.testGate.request({
       projectId: execution.projectId,
       taskDatabaseId: execution.databaseTaskId,
@@ -211,6 +232,23 @@ export class BaselinePreflightRecovery {
     return baseline.status === 'passed'
       ? { success: true, baseline, integrationCommit }
       : { success: false, baseline, integrationCommit, error: `Baseline continuou vermelho após a correção do Monitor: ${this.failureSummary(baseline)}` }
+  }
+
+  /**
+   * Bloqueio 5466/s2605 (subtarefa 3): estado do working tree pós-`persistBaselineCorrection`.
+   * Mesma semântica do sinal do preparador (`worktreeDirtyStatus`): porcelain com
+   * untracked incluído, ignorados do .gitignore fora; falha de leitura degrada como
+   * limpo (paridade conservadora — o gate em si falharia alto depois, nunca falso
+   * -verde por leitura de status).
+   */
+  private async worktreeStatusAfterCorrection(integrationPath: string): Promise<{ dirty: boolean; entries: string[] }> {
+    try {
+      const { stdout } = await execFileAsync('git', ['status', '--porcelain', '--untracked-files=all'], { cwd: integrationPath, encoding: 'utf8' })
+      const entries = stdout.split('\n').map(line => line.trim()).filter(Boolean)
+      return { dirty: entries.length > 0, entries }
+    } catch {
+      return { dirty: false, entries: [] }
+    }
   }
 
   private async models(projectSlug: string): Promise<string[]> {

@@ -35,6 +35,15 @@ export {
   type OutboxStuckReconcilerConfig,
   type OutboxStuckSummary,
 } from './OutboxStuckReconciler.js'
+export {
+  OutboxDeferAgingWatcher,
+  OUTBOX_DEFER_AGING_EVENT,
+  OUTBOX_AGING_ALERT_MINUTES_DEFAULT,
+  OUTBOX_AGING_ALERT_DEFERS_DEFAULT,
+  OUTBOX_AGING_INTERVAL_MS_DEFAULT,
+  type OutboxDeferAgingWatcherConfig,
+  type OutboxDeferAgingSummary,
+} from './OutboxDeferAgingWatcher.js'
 export { QueueLeadership, type QueueLeadershipConfig } from './QueueLeadership.js'
 export {
   MessageProcessingClaimReconciler,

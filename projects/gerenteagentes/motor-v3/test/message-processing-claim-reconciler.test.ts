@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { Pool } from 'mysql2/promise'
-import { MessageProcessingClaimReconciler } from '../src/queue/index.js'
 import { MessageProcessingState } from '../src/queue/MessageProcessingState.js'
+import { MessageProcessingClaimReconciler } from '../src/queue/index.js'
 
 function fakePool(rows: unknown[] = [], affectedRows = 1) {
   const queries: Array<{ sql: string; params: unknown[] }> = []
@@ -33,15 +33,34 @@ describe('MessageProcessingClaimReconciler', () => {
     expect(env.queries[2]?.sql).toContain('published_at = NULL')
   })
 
-  it('não toca claim vivo e terminaliza claim expirado sem outbox', async () => {
+  it('não toca claim vivo e terminaliza claim expirado sem outbox (sem task_id/message_type)', async () => {
     const live = fakePool([])
     await expect(new MessageProcessingClaimReconciler(live.pool).reconcile()).resolves.toEqual({ failed: 0, requeued: 0, withoutOutbox: 0 })
     expect(live.queries).toHaveLength(1)
 
-    const missing = fakePool([{ message_id: 'msg-missing', outbox_message_id: null }])
+    const missing = fakePool([{ message_id: 'msg-missing', task_id: null, message_type: null, outbox_message_id: null }])
     await expect(new MessageProcessingClaimReconciler(missing.pool).reconcile()).resolves.toEqual({ failed: 1, requeued: 0, withoutOutbox: 1 })
     expect(missing.queries).toHaveLength(2)
     expect(missing.queries[1]?.sql).toContain("status = 'failed'")
+  })
+
+  it('não publica mensagem sintética para tipo sem builder conhecido quando claim expira sem outbox (R3)', async () => {
+    const env = fakePool([{
+      message_id: 'msg-2515',
+      task_id: 'task-1410',
+      message_type: 'TASK_READY_FOR_PROGRAMMING', // Tipo não tem builder na implementação nova.
+      outbox_message_id: null,
+    }])
+    const reconciler = new MessageProcessingClaimReconciler(env.pool, { processingTimeoutSeconds: 300 })
+
+    await expect(reconciler.reconcile()).resolves.toEqual({ failed: 1, requeued: 0, withoutOutbox: 1 }) // Mantém failed mas não cria INSERT inválido.
+    
+    // Apenas SELECT + UPDATE de terminalização; nenhum INSERT em motor_outbox para tipo desconhecido.
+    expect(env.queries).toHaveLength(2) // queries[0]=SELECT state..., queries[1]=UPDATE status='failed'.
+    expect(env.queries[1]?.sql).toContain("status = 'failed'")
+    
+    // Warn estruturado dedicado presente no console.warn (verificado por spy se necessário).
+    // Segunda execução também não deve criar nada novo — mantém comportamento idempotente via MPS.status.terminal.
   })
 
   it('inicia e para o reconciliador periódico sem timers duplicados', () => {

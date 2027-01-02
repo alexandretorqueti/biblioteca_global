@@ -134,6 +134,27 @@
       "when": 1798300375044,
       "tag": "0017_realtime_task_status_state",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "5",
+      "when": 1798450000000,
+      "tag": "0018_motor_outbox_aging_alert",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "5",
+      "when": 1798724467000,
+      "tag": "0019_realtime_outbox_dead_backoff",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "5",
+      "when": 1798724467001,
+      "tag": "0020_remediate_realtime_event_outbox_dead_letter",
+      "breakpoints": true
     }
   ]
 }

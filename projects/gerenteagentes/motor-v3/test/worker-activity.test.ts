@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { describe, expect, it, vi } from 'vitest'
 import { WorkerActivityService, workerActivitySignature } from '../src/status/WorkerActivity.js'
 
@@ -350,6 +352,28 @@ describe('WorkerActivityService', () => {
       expect(result.workers).toHaveLength(3)
     })
 
+    // Correção pós-deploy de7810db (subtarefa 2790): o catch de resolvePostDeployGate
+    // degrada para REPouso (fail-open), alinhado a PostDeployVerifier.pipelineIsIdleForPostDeploy.
+    // Antes, `postDeployPipelineActive = false` no catch fazia o card pintar
+    // 'waiting_motor' exatamente quando a consulta FALHAVA — oposto do comentário
+    // "Falha de consulta degrada para repouso". Com pendências existentes, o código
+    // antigo pintaria waiting_motor; o correto é idle reportando pendingCount.
+    it('falha da consulta canônica do gate ⇒ card degrada para idle (NUNCA waiting_motor por falha)', async () => {
+      const pool = { query: vi.fn().mockImplementation((sql: string) => {
+        if (String(sql).includes('deploy_batches')) return [[{ batch_id: 'deploy-e', status: 'pending', task_id: 'task-6', titulo: 'Sexta' }]]
+        if (String(sql).includes('postdeploy_monitor')) return [[]]
+        if (String(sql).includes('motor_active_executions')) return [[]]
+        if (String(sql).includes("'motor.postdeploy.require_idle'")) return [[{ valor: 'true' }]] // flag LIGADA
+        if (String(sql).includes('subtarefas') || String(sql).includes('test_gate_jobs')) throw new Error('predicado fora')
+        return [[]]
+      }) }
+      const activity = new WorkerActivityService(pool as any, () => [], { isActive: vi.fn().mockResolvedValue(true) } as any)
+
+      const result = await activity.getActivity()
+
+      expect(result.postDeploy).toMatchObject({ state: 'idle', pendingCount: 1 })
+    })
+
     it('assinatura muda em transições de início/fim/pausa do pós-deploy e é estável no mesmo estado', async () => {
       const working = postDeployService({
         working: [{ execution_id: 'postdeploy-deploy-1-1', task_id: 'task-5', titulo: 'Quinta', batch_id: 'deploy-1' }],
@@ -377,6 +401,78 @@ describe('WorkerActivityService', () => {
     it('assinatura tolera snapshot legado sem o bloco postDeploy', () => {
       const legado = { motor: { isActive: true, isRunning: false, activeExecutionsCount: 0, activity: null }, workers: [] } as any
       expect(() => workerActivitySignature(legado)).not.toThrow()
+    })
+
+    // Regressão do finding pós-deploy (task-p2-1397 / subtarefa 2522): as duas
+    // queries do bloco postDeploy usavam `CAST(COALESCE(NULLIF(t.external_id,
+    // ''), CAST(t.id AS CHAR))) AS CHAR)` — parêntese desbalanceado que gerava
+    // errno 1064 no MySQL; o catch silencioso degradava para []/null e travava
+    // o card 'Pós Deploy' em idle/pendingCount:0. Este teste falha com a SQL
+    // antiga (parênteses) e passa com a expressão canônica.
+    describe('SQL das queries do pós-deploy (regressão parênteses balanceados)', () => {
+      function capturaService() {
+        const calls: string[] = []
+        const pool = { query: vi.fn().mockImplementation((sql: string) => {
+          calls.push(String(sql))
+          return [[]]
+        }) }
+        const gate = { isActive: vi.fn().mockResolvedValue(true) }
+        return { activity: new WorkerActivityService(pool as any, () => [], gate), calls }
+      }
+
+      /**
+       * Balanceamento de parênteses ignorando conteúdo entre aspas simples:
+       * as queries não contêm aspas duplas nem comentários `--`, então esta
+       * varredura é suficiente e determinística para os literais usados nelas.
+       */
+      function assertBalancedSql(label: string, sqls: readonly string[]): void {
+        expect(sqls.length).toBeGreaterThan(0)
+        for (const [index, sql] of sqls.entries()) {
+          let depth = 0
+          let inString = false
+          for (const ch of sql) {
+            if (ch === "'") { inString = !inString; continue }
+            if (inString) continue
+            if (ch === '(') depth += 1
+            else if (ch === ')') depth -= 1
+            // Um ')' fechando o que nunca abriu ⇒ desbalanceado antes do fim.
+            expect(depth, `${label} [#${index}] fechou parêntese sem abrir`).toBeGreaterThanOrEqual(0)
+          }
+          expect(inString, `${label} [#${index}] terminou com string aberta`).toBe(false)
+          expect(depth, `${label} [#${index}] terminou desbalanceada (${depth})`).toBe(0)
+        }
+      }
+
+      it('readPostDeployWorking emite SQL com parênteses balanceados e a expressão canônica', async () => {
+        const { activity, calls } = capturaService()
+        await activity.getActivity()
+        const workingSql = calls.filter(sql => sql.includes("e.phase = 'postdeploy_monitor'"))
+        assertBalancedSql('readPostDeployWorking', workingSql)
+        for (const sql of workingSql) {
+          expect(sql).toContain("COALESCE(NULLIF(t.external_id, ''), CAST(t.id AS CHAR))")
+          expect(sql).not.toContain('CHAR))) AS CHAR')
+        }
+      })
+
+      it('readPendingPostDeployVerifications emite SQL com parênteses balanceados e a expressão canônica', async () => {
+        const { activity, calls } = capturaService()
+        await activity.getActivity()
+        const pendingSql = calls.filter(sql => sql.includes('motor_postdeploy_verifications'))
+        assertBalancedSql('readPendingPostDeployVerifications', pendingSql)
+        for (const sql of pendingSql) {
+          expect(sql).toContain("COALESCE(NULLIF(t.external_id, ''), CAST(t.id AS CHAR))")
+          expect(sql).not.toContain('CHAR))) AS CHAR')
+        }
+      })
+
+      it('toda SQL emitida pelo serviço está com parênteses balanceados (varredura ampla)', async () => {
+        const { activity, calls } = capturaService()
+        await activity.getActivity()
+        // Garante que a varredura ampla pegou as queries do pós-deploy também.
+        expect(calls.some(sql => sql.includes("e.phase = 'postdeploy_monitor'"))).toBe(true)
+        expect(calls.some(sql => sql.includes('motor_postdeploy_verifications'))).toBe(true)
+        assertBalancedSql('worker-activity (todas as queries)', calls)
+      })
     })
   })
 })

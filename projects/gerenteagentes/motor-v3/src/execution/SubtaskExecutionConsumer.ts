@@ -12,7 +12,7 @@ import type { PrimitiveContext } from '../primitives/types.js'
 import type { DevelopmentPrompt, WorkerLauncher, WorkerResult } from '../worker-launcher/WorkerLauncher.js'
 import type { MySqlDevelopmentExecutionRepository, SubtaskExecutionContext } from './DevelopmentExecutionRepository.js'
 import { GitWorktreePreparer, IntegrationBaseSyncConflictError, IntegrationBranchMissingError, StaleIntegrationSeedError } from './GitWorktreePreparer.js'
-import type { PreparedWorktree } from './GitWorktreePreparer.js'
+import type { PreparedWorktree, IntegrationWorktreeStatus } from './GitWorktreePreparer.js'
 import { resolveTaskLineageBase, type TaskLineageBase } from '../features/lineage-base.js'
 import { computeWorkspaceStateFingerprint } from '../testing/workspaceStateFingerprint.js'
 import type {
@@ -220,6 +220,27 @@ export class SubtaskExecutionConsumer {
       await this.deferConflictingExecution(operationId, message, execution, 'development_session_recovery_owned')
       return
     }
+    // Bloqueio 5466 / subtarefa 2605 (2026-12-31): sessão 'baseline_fix' ativa é
+    // DONA do ciclo de vida da subtarefa — ela edita o worktree de integração sem
+    // commitar e quem commita é persistBaselineCorrection, conduzida pelo
+    // DevelopmentSessionRecoveryReconciler (que já varre purpose IN
+    // ('development','baseline_fix')). A checagem acima só vê purpose
+    // ='development' e por isso ignorava a 4291-equivalente: a reentrega pós-swap
+    // abria execução paralela, rodava baseline sobre a working tree suja e
+    // carimbava o commit limpo como verde. Aqui NÃO se cria sessão e NÃO se queima
+    // tentativa: adiamento durável com motivo próprio até o reconciliador concluir
+    // recoverBaselineFixSession + persistBaselineCorrection. Mensagens vindas do
+    // próprio reconciliador (recoverBaselineFixSession reentra em handle() com
+    // payload.recoveredSession=true, já sobre o commit limpo pós-commit) são o
+    // caminho legítimo de conclusão e não se auto-bloqueiam.
+    if (!message.payload.recoveredSession
+      && await this.repository.hasActiveBaselineFixSession?.(subtaskId)) {
+      await this.log(operationId, 2, message, {
+        phase: 'rejected', outcome: 'skipped', subtaskId, reasonCode: 'baseline_fix_session_recovery_owned',
+      })
+      await this.deferConflictingExecution(operationId, message, execution, 'baseline_fix_session_recovery_owned')
+      return
+    }
     // Proteção contra recriação de sessão após DONE processado.
     // Se uma sessão foi concluída com sucesso nos últimos 10 minutos,
     // rejeita a mensagem em vez de criar nova sessão concorrente.
@@ -313,6 +334,17 @@ export class SubtaskExecutionConsumer {
           })
         }
         sequence = await this.logWorktreeRecoveries(operationId, sequence, message, subtaskId, integration.recoveries ?? [])
+        // Bloqueio 5466/s2605 — invariante de baseline limpo, ANTES de qualquer
+        // preparação de ambiente/runBaseline sobre a integração: o test_run 3798
+        // rodou 7469/7469 sobre a working tree suja da sessão baseline_fix e
+        // carimbou o commit limpo `cacca72d` como verde → post_dev do worktree
+        // derivado falso-positivo ("16 regressões novas", bloqueio #5466). A
+        // sujeira aqui só sobrevive sem sessão baseline_fix ativa (a guarda da
+        // subtarefa 1 adiou o caso com sessão ativa; a corrida residual entre a
+        // guarda e o baseline é tratada dentro do próprio guard).
+        const dirtyGuard = await this.refuseBaselineOnDirtyIntegration(
+          operationId, sequence, message, execution, integration, subtaskId)
+        if (dirtyGuard.blocked) return
         if (this.environmentPreparer) {
           const packages = await this.environmentPreparer.prepare(integration.integrationPath)
           await this.log(operationId, sequence++, message, {
@@ -347,6 +379,13 @@ export class SubtaskExecutionConsumer {
         primitiveCode: 'run_test_baseline', result: { testRunId: baseline.id, status: baseline.status, failureCount: baseline.failures.length },
       })
       if (baseline.status !== 'passed' && this.isEnvironmentFailure(baseline) && this.environmentPreparer) {
+        // Retry de ambiente também respeita o invariante de baseline limpo: a
+        // preparação de ambiente roda `ensureCleanWorkspace` e podem existir
+        // arquivos sujos no worktree de integração — nunca re-carimbar
+        // `phase:'baseline'`/`commitSha=integration.baseCommit` sobre sujeira.
+        const retryDirtyGuard = await this.refuseBaselineOnDirtyIntegration(
+          operationId, sequence, message, execution, integration, subtaskId, 'baseline_environment_retry')
+        if (retryDirtyGuard.blocked) return
         await this.environmentPreparer.prepare(integration.integrationPath)
         baseline = await this.runBaseline(execution, subtaskId, integration, message)
         await this.log(operationId, sequence++, message, {
@@ -447,6 +486,7 @@ export class SubtaskExecutionConsumer {
       databaseTaskId: execution.databaseTaskId,
       projectId: execution.projectId,
       subtaskId,
+      subtaskSeq: execution.seq,
       executionId: message.executionId,
       generation: execution.generation ?? 1,
       projectSlug: execution.projectSlug,
@@ -573,14 +613,7 @@ export class SubtaskExecutionConsumer {
       const devPrompt = await this.buildPrompt(execution, workspace.path)
       const onModelFailure = (model: string, error: string) =>
         this.repository.recordModelFailure(model, error)
-      const runGate = this.testGate && !noCode
-        ? async (gateContext: PrimitiveContext, phase: 'post_dev' | 'rework') => {
-          if (this.environmentPreparer) {
-            await this.environmentPreparer.prepare(gateContext.worktreePath)
-          }
-          return this.runDifferentialGate(execution, gateContext, phase, message)
-        }
-        : undefined
+      const runGate = this.createDifferentialGateCallback(execution, message)
       // R2 (subtarefa 2515): piso de 3h para missão em modelo LOCAL — o prazo
       // de ack é elevado ao piso com warn auditado (precedência: env/config
       // menor NÃO corta missão local antes). ⚠ O consumer_timeout do broker e
@@ -674,7 +707,7 @@ export class SubtaskExecutionConsumer {
       return
     }
     const contextMetrics = this.loopGuards?.snapshot(context.sessionKey) ?? null
-    const next = (result.success && noCode) || (result.success && result.noChangesNeeded)
+    const next = this.shouldCompleteWithoutCode(result, noCode)
       ? await this.repository.completeNoCodeExecution(execution, message, result.response ?? '', result.legacyNoCodeChange === true)
       : await this.repository.finishExecution(execution, message, result)
     await this.recordEvent(message.taskId, next.type, { subtaskId, executionId: message.executionId, success: result.success })
@@ -819,6 +852,7 @@ export class SubtaskExecutionConsumer {
       databaseTaskId: execution.databaseTaskId,
       projectId: execution.projectId,
       subtaskId,
+      subtaskSeq: execution.seq,
       executionId: message.executionId,
       generation: execution.generation ?? 1,
       projectSlug: execution.projectSlug,
@@ -1153,6 +1187,32 @@ export class SubtaskExecutionConsumer {
     return this.runGit(cwd, ['rev-parse', 'HEAD'])
   }
 
+  /**
+   * Marco-base durável para a recuperação com fallback de contextos
+   * (tarefa 1425 / subtarefa 2599): `tarefa_contextos_execucao` não guarda
+   * commit, então a única fonte determinística é `git merge-base` entre a
+   * branch da subtarefa e a branch base (local, depois remota). Falha de git
+   * ou detached HEAD → null — a guarda canônica mantém o erro original;
+   * nunca se inventa um commit.
+   */
+  private async resolveRecoveryBaseCommit(worktreePath: string | null, baseBranch: string): Promise<string | null> {
+    if (!worktreePath || !baseBranch) return null
+    try {
+      const repoRoot = await this.gitTopLevel(worktreePath)
+      const branch = await this.gitCurrentBranch(worktreePath)
+      if (!branch || branch === 'HEAD') return null
+      for (const baseRef of [baseBranch, `origin/${baseBranch}`]) {
+        try {
+          const out = await this.runGit(repoRoot, ['merge-base', baseRef, branch])
+          if (out) return out
+        } catch { /* ref inexistente → tenta a próxima */ }
+      }
+      return null
+    } catch {
+      return null
+    }
+  }
+
   /** Raiz absoluta do repositório git que contém `cwd` (fallback: o próprio cwd). */
   private async gitTopLevel(cwd: string): Promise<string> {
     try {
@@ -1184,7 +1244,7 @@ export class SubtaskExecutionConsumer {
     operationId: string,
     message: QueueMessage,
     execution: SubtaskExecutionContext,
-    reason: 'development_session_recovery_owned' | 'development_session_already_completed' | 'live_lease_conflict_before_worker',
+    reason: 'development_session_recovery_owned' | 'development_session_already_completed' | 'live_lease_conflict_before_worker' | 'baseline_fix_session_recovery_owned',
   ): Promise<void> {
     const defer = (this.repository as typeof this.repository & {
       deferExecutionMessage?: (
@@ -1235,6 +1295,18 @@ export class SubtaskExecutionConsumer {
         })
         return
       }
+      // Bloqueio 5466 / subtarefa 2605: mesma proteção para a sessão
+      // baseline_fix vinculada — o reconciliador conduz recoverBaselineFixSession
+      // + persistBaselineCorrection; terminalizar aqui mataria a correção de
+      // baseline em andamento e reabriria o caminho para o baseline sujo.
+      if (await this.repository.hasActiveBaselineFixSession?.(subtaskId)) {
+        await this.log(operationId, 3, message, {
+          phase: 'rejected', outcome: 'skipped', subtaskId,
+          reasonCode: 'conflict_exhausted_baseline_fix_owned',
+          result: { reason },
+        })
+        return
+      }
       throw new Error(`Conflito de execução DEV persistente; adiamentos esgotados (${reason})`)
     }
   }
@@ -1249,7 +1321,48 @@ export class SubtaskExecutionConsumer {
     baselineRunId?: number
   }): Promise<void> {
     const subtaskId = Number(input.message.payload.subtaskId)
-    const execution = await this.repository.getExecutionContext(input.message.taskId, subtaskId)
+    const operationId = randomUUID()
+    // Rota canônica de recuperação (tarefa 1425): quando subtarefas.workspace_*
+    // está NULL mas o vínculo durável existe em tarefa_contextos_execucao,
+    // resolve o worktree por lá. Fallback EXCLUSIVO da recuperação — claim
+    // normal e verificação seguem com getExecutionContext sem fallback.
+    let execution = await this.repository.getExecutionContext(input.message.taskId, subtaskId)
+    if (
+      execution && !execution.workspacePath && !execution.workspaceBranch && !execution.workspaceBaseCommit &&
+      typeof (this.repository as { getRecoveryWorkspaceFallback?: unknown }).getRecoveryWorkspaceFallback === 'function'
+    ) {
+      type RecoveryRepositoryPort = {
+        getRecoveryWorkspaceFallback: (taskId: string, subtaskId: number) => Promise<{ sourceContextId: number; worktreePath: string | null; branchName: string | null } | null>
+      }
+      const fallback = await (this.repository as RecoveryRepositoryPort).getRecoveryWorkspaceFallback(input.message.taskId, subtaskId)
+      if (fallback?.worktreePath || fallback?.branchName) {
+        // Nunca inventar valores: cada campo cai só quando NULL em subtarefas.
+        // O marco-base não vive em tarefa_contextos_execucao; sua única fonte
+        // determinística é o merge-base entre a branch da subtarefa e a branch
+        // base (resolveRecoveryBaseCommit). Sem path nem base derivável, a
+        // guarda canônica abaixo mantém o erro `sem worktree persistido`.
+        const resolvedBaseCommit =
+          execution.workspaceBaseCommit
+          ?? (fallback as { baseCommit?: string | null }).baseCommit
+          ?? await this.resolveRecoveryBaseCommit(
+            fallback.worktreePath ?? execution.workspacePath,
+            execution.baseBranch,
+          )
+        execution = {
+          ...execution,
+          workspacePath: execution.workspacePath ?? fallback.worktreePath ?? null,
+          workspaceBranch: execution.workspaceBranch ?? fallback.branchName ?? null,
+          workspaceBaseCommit: resolvedBaseCommit,
+        }
+        // A origem do fallback vai no campo aberto `result` (JSON livre) — sem
+        // mudança de schema nem migration para metadado novo.
+        await this.log(operationId, 0, input.message, {
+          phase: 'received', outcome: 'executed', subtaskId,
+          reasonCode: 'development_session_recovered_workspace_fallback',
+          result: { sourceContextId: fallback.sourceContextId },
+        })
+      }
+    }
     if (!execution) return
     this.validateContext(execution)
     if (!execution.workspacePath || !execution.workspaceBranch || !execution.workspaceBaseCommit) {
@@ -1267,6 +1380,7 @@ export class SubtaskExecutionConsumer {
       databaseTaskId: execution.databaseTaskId,
       projectId: execution.projectId,
       subtaskId,
+      subtaskSeq: execution.seq,
       executionId: input.message.executionId,
       generation: execution.generation ?? 1,
       projectSlug: execution.projectSlug,
@@ -1287,19 +1401,13 @@ export class SubtaskExecutionConsumer {
       logger: console,
     }
     const noCode = ['analysis', 'no_code_change', 'external_operation'].includes(execution.completionKind ?? '')
-    const operationId = randomUUID()
     await this.log(operationId, 1, input.message, {
       phase: 'received', outcome: 'executed', subtaskId, reasonCode: 'development_session_recovered',
     })
     const result = await this.worker.recoverCompletedTask(
       context,
       input.response,
-      this.testGate && !noCode ? async (gateContext, phase) => {
-        if (this.environmentPreparer) {
-          await this.environmentPreparer.prepare(gateContext.worktreePath, { allowBaseWorkspace: gateContext.allowBaseWorkspace })
-        }
-        return this.runDifferentialGate(execution, gateContext, phase, input.message)
-      } : undefined,
+      this.createDifferentialGateCallback(execution, input.message, true),
       noCode,
       this.scopeEvidence(execution),
       execution.completionKind === null,
@@ -1309,7 +1417,7 @@ export class SubtaskExecutionConsumer {
       await this.recoverUrgentCompletion(operationId, input, execution, context, result)
       return
     }
-    const next = (result.success && noCode) || (result.success && result.noChangesNeeded)
+    const next = this.shouldCompleteWithoutCode(result, noCode)
       ? await this.repository.completeNoCodeExecution(execution, input.message, result.response ?? input.response, result.legacyNoCodeChange === true)
       : await this.repository.finishExecution(execution, input.message, result)
     await this.recordEvent(input.message.taskId, next.type, { subtaskId, executionId: input.message.executionId, success: result.success, recovered: true })
@@ -1390,6 +1498,106 @@ export class SubtaskExecutionConsumer {
     await this.handle(input.message)
   }
 
+  /**
+   * Leitura do invariante de baseline limpo (bloqueio 5466/s2605): usa o sinal
+   * já exposto por `prepareIntegration` (`integrationDirty`, com `lineage.reason
+   * === 'integration_worktree_dirty'` como corroboracão) e só refaz o
+   * `git status` quando o preparador não forneceu o sinal (reavaliação tardia /
+   * double de teste antigo). Sem nenhum sinal disponível → limpo (nunca
+   * bloquear por desconhecimento; o gate em si falharia alto).
+   */
+  private async integrationDirtyForBaseline(integration: PreparedWorktree): Promise<IntegrationWorktreeStatus> {
+    if (integration.integrationDirty) return integration.integrationDirty
+    if (integration.lineage?.reason === 'integration_worktree_dirty') {
+      return { dirty: true, entries: [] }
+    }
+    if (typeof this.worktrees.worktreeDirtyStatus === 'function') {
+      return this.worktrees.worktreeDirtyStatus(integration.integrationPath)
+    }
+    return { dirty: false, entries: [] }
+  }
+
+  /**
+   * Bloqueio 5466 / subtarefa 2605 — invariante de baseline limpo.
+   *
+   * Nunca executar `runBaseline` (que grava `test_runs phase='baseline'` com
+   * `commit_sha=integration.baseCommit`) nem preparar o ambiente do gate sobre
+   * worktree de integração sujo: a suíte veria arquivos que NÃO estão no commit
+   * carimbado (falso verde do test_run 3798) e o worktree derivado do commit
+   * limpo falharia em seguida como "regressão nova".
+   *
+   * Decisão de design (spec da subtarefa): bloqueio acionável, nunca
+   * auto-limpeza destrutiva — o `GitOperationStateDetector` classifica apenas
+   * marcadores de operação git em andamento (cherry-pick/merge/rebase), não
+   * "sujeira órfã terminal"; logo não há hoje base segura para descartar os
+   * arquivos. Descarte só ocorre nos caminhos já previstos e conservadores do
+   * preparador (salvage/reset apenas quando a branch não contém a base
+   * promovida — `resetDirtyIntegrationToOriginBase`), nunca aqui.
+   *
+   * Ramificações:
+   * - sessão `baseline_fix` ativa (corrida entre a guarda da sub1 e o baseline,
+   *   ou reentrega): o reconciliador é dono → adiamento durável, sem bloqueio;
+   * - sem sessão ativa: `finishPreflightBlock` com wait_code estável
+   *   `baseline_refused_dirty_integration_worktree`, citando o caminho e as
+   *   ações do monitor (commitar via baseline_fix ou descartar a sujeira).
+   *
+   * A sujeira vem de `integration.integrationDirty` (medido uma vez dentro de
+   * `prepareIntegration` — fonte única, sem shell-out duplicado); em reavaliações
+   * tardias (retry de ambiente) refaz a leitura via `worktreeDirtyStatus` para
+   * capturar races. Sem nenhum sinal disponível, não bloqueia (o gate em si
+   * falharia alto — nunca bloquear por desconhecimento).
+   */
+  private async refuseBaselineOnDirtyIntegration(
+    operationId: string,
+    sequence: number,
+    message: QueueMessage,
+    execution: SubtaskExecutionContext,
+    integration: PreparedWorktree,
+    subtaskId: number,
+    stage: 'baseline_preflight' | 'baseline_environment_retry' = 'baseline_preflight',
+  ): Promise<{ blocked: boolean }> {
+    // Primeira chamada: sinal fresco que saiu do `prepareIntegration` (fonte
+    // única, sem shell-out duplicado). Retry de ambiente: refaz a leitura quando
+    // o preparador expõe `worktreeDirtyStatus` — entre o primeiro baseline e o
+    // retry uma sessão concorrente pode ter sujo o worktree.
+    const status = stage === 'baseline_environment_retry' && typeof this.worktrees.worktreeDirtyStatus === 'function'
+      ? await this.worktrees.worktreeDirtyStatus(integration.integrationPath)
+      : await this.integrationDirtyForBaseline(integration)
+    const dirty = status.dirty
+    if (!dirty) return { blocked: false }
+    // Sessão baseline_fix viva = o reconciliador conduz persistBaselineCorrection
+    // (commita a sujeira e reentra sobre o commit limpo). Adiar, não bloquear.
+    if (await this.repository.hasActiveBaselineFixSession?.(subtaskId)) {
+      await this.log(operationId, sequence, message, {
+        phase: 'rejected', outcome: 'skipped', subtaskId,
+        reasonCode: 'baseline_fix_session_recovery_owned',
+        result: { stage, integrationPath: integration.integrationPath },
+      })
+      await this.deferConflictingExecution(operationId, message, execution, 'baseline_fix_session_recovery_owned')
+      return { blocked: true }
+    }
+
+    const entries = status.entries
+    const preview = entries.slice(0, 8).join(', ')
+    const detail = stage === 'baseline_environment_retry'
+      ? ' O retry de ambiente do baseline foi recusado pelo mesmo invariante.'
+      : ''
+    await this.log(operationId, sequence, message, {
+      phase: 'rejected', outcome: 'skipped', subtaskId,
+      reasonCode: 'baseline_refused_dirty_integration_worktree',
+      result: { stage, integrationPath: integration.integrationPath, dirtyCount: entries.length, sample: preview },
+    })
+    await this.finishPreflightBlock(operationId, sequence + 1, message, execution,
+      'baseline_refused_dirty_integration_worktree: o worktree de integração ' +
+      `(${integration.integrationPath}) está sujo (${entries.length} arquivo(s): ${preview || 'listagem indisponível'}) e ` +
+      'não há sessão baseline_fix ativa para commitar a correção. O motor recusou o baseline para não gravar ' +
+      `test_run phase='baseline' verde sobre ${integration.baseCommit} sem as mudanças da working tree.${detail} ` +
+      'Ação do monitor: commitar o conteúdo legítimo do worktree na branch de integração (ou abrir/acionar ' +
+      'baseline_fix), ou descartar a sujeira órfã após confirmar que nenhuma sessão viva a produz; depois resolver o bloqueio. ' +
+      '(wait_code=baseline_refused_dirty_integration_worktree)')
+    return { blocked: true }
+  }
+
   private async runBaseline(
     execution: SubtaskExecutionContext,
     subtaskId: number,
@@ -1462,6 +1670,146 @@ export class SubtaskExecutionConsumer {
     } catch (error) {
       console.warn('[SubtaskExecutionConsumer] falha ao rotear baseline vermelho pelo catálogo:', error instanceof Error ? error.message : String(error))
     }
+  }
+
+  /**
+   * Bloqueio 5497 (tarefa 1459 / subtarefa 2669): uma subtarefa marcada como
+   * `noCode` (`analysis`, `no_code_change`, `external_operation`) que produziu
+   * diff real no worktree (`result.hasChanges === true`) não pode ser concluída
+   * por `completeNoCodeExecution` — isso descartaria o diff sem commit nem
+   * integração. Quando `hasChanges` é `false` ou `undefined`, mantém o fluxo
+   * histórico de conclusão sem código.
+   */
+  private shouldCompleteWithoutCode(result: WorkerResult, noCode: boolean): boolean {
+    return result.success && result.hasChanges !== true && (noCode || result.noChangesNeeded === true)
+  }
+
+  /**
+   * Bloqueio 5497: sempre que `this.testGate` existe (mesmo em `noCode`),
+   * injeta o callback diferencial no `WorkerLauncher`. Para subtarefas `noCode`
+   * sem diff o `WorkerLauncher` retorna antes de invocá-lo; se houver diff real,
+   * prepara baseline + ambiente sob demanda e roda o gate diferencial em vez de
+   * cair no fallback legado `runBuild` sem `node_modules` na raiz.
+   */
+  private createDifferentialGateCallback(
+    execution: SubtaskExecutionContext,
+    source: QueueMessage,
+    alwaysPassAllowBaseOption = false,
+  ): ((gateContext: PrimitiveContext, phase: 'post_dev' | 'rework') => Promise<{
+    success: boolean
+    error?: string
+    runId?: number
+    newFailureCount?: number
+    preExistingFailureCount?: number
+    resolvedFailureCount?: number
+    retryableByDeveloper?: boolean
+  }>) | undefined {
+    if (!this.testGate) return undefined
+    return async (gateContext: PrimitiveContext, phase: 'post_dev' | 'rework') => {
+      if (!gateContext.baselineRunId) {
+        // Bloqueio 5466/s2605: o baseline sob demanda é o caminho análogo nomeado
+        // na spec — leva grava o primeiro test_run phase='baseline' da execução
+        // (noCode com diff na lane normal, recuperação de sessão). A guarda do
+        // invariante de baseline limpo vive dentro de `ensureOnDemandBaseline`.
+        const ensured = await this.ensureOnDemandBaseline(execution, gateContext, source)
+        if (!ensured.success) return ensured
+      }
+      if (this.environmentPreparer) {
+        await (alwaysPassAllowBaseOption || gateContext.allowBaseWorkspace
+          ? this.environmentPreparer.prepare(gateContext.worktreePath, { allowBaseWorkspace: gateContext.allowBaseWorkspace })
+          : this.environmentPreparer.prepare(gateContext.worktreePath))
+      }
+      return this.runDifferentialGate(execution, gateContext, phase, source)
+    }
+  }
+
+  private async ensureOnDemandBaseline(
+    execution: SubtaskExecutionContext,
+    gateContext: PrimitiveContext,
+    source: QueueMessage,
+  ): Promise<{ success: boolean; error?: string; retryableByDeveloper?: boolean }> {
+    let integration: PreparedWorktree
+    try {
+      const lineage = lineageBaseFor(execution)
+      integration = await this.worktrees.prepareIntegration({
+        taskId: execution.taskId,
+        repoPath: execution.repoPath,
+        repoPathHost: execution.repoPathHost,
+        projectLayout: execution.projectLayout,
+        ...(lineage
+          ? { baseBranch: lineage.lineageBranch, lineageFallbackBase: execution.baseBranch }
+          : { baseBranch: execution.baseBranch }),
+        subtaskId: execution.subtaskId,
+      })
+      // Bloqueio 5466/s2605 — caminho análogo do invariante de baseline limpo:
+      // em subtarefas noCode com diff (e recuperações) este é o PRIMEIRO (e
+      // único) ponto onde phase='baseline'/commit_sha=integration.baseCommit
+      // seria gravado. Sujeira no worktree de integração → recusar o baseline
+      // sob demanda com mensagem acionável (wait_code citado); aqui o worker DEV
+      // já está vivo conduzindo o gate, então o caminho terminal legítimo é o do
+      // próprio gate (falha não-retryable) — nunca o falso verde. Sessão
+      // baseline_fix ativa é adjudicada pelo guard da lane normal / reconciliador.
+      const onDemandDirty = await this.integrationDirtyForBaseline(integration)
+      if (onDemandDirty.dirty) {
+        return {
+          success: false,
+          retryableByDeveloper: false,
+          error: 'baseline_refused_dirty_integration_worktree: o worktree de integração '
+            + `(${integration.integrationPath}) está sujo (${onDemandDirty.entries.slice(0, 8).join(', ') || 'listagem indisponível'}) `
+            + 'e o baseline sob demanda foi recusado para não gravar test_run verde sobre ' 
+            + `${integration.baseCommit} sem as mudanças da working tree. Ação: commitar/descartar a sujeira na integração ` 
+            + 'ou acionar baseline_fix, depois reexecutar.',
+        }
+      }
+      if (this.environmentPreparer) {
+        await this.environmentPreparer.prepare(integration.integrationPath)
+      }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      return {
+        success: false,
+        retryableByDeveloper: false,
+        error: `Falha ao preparar baseline sob demanda para entrega com diff em subtarefa noCode: ${detail}`,
+      }
+    }
+    let baseline = await this.runBaseline(execution, execution.subtaskId, integration, source)
+    if (baseline.status !== 'passed' && this.isEnvironmentFailure(baseline) && this.environmentPreparer) {
+      // Bloqueio 5466/s2605 (subtarefa 3 — ramo de retomada): o retry de ambiente
+      // do baseline sob demanda re-executava `runBaseline` (e o `prepare` na
+      // integração) sem reavaliar a sujeira — paridade com o retry da lane
+      // normal (subtarefa 2): entre o primeiro baseline e o retry uma sessão
+      // baseline_fix concorrente pode ter sujo o worktree, e o 2º runBaseline
+      // carimbaria `phase='baseline'`/`commit_sha=integration.baseCommit` sobre
+      // arquivos que não estão no commit. Aqui o worker DEV está vivo conduzindo
+      // o gate, então a recusa é pela via do próprio gate (falha não-retryable
+      // com o wait_code), nunca o falso verde.
+      const retryDirty = typeof this.worktrees.worktreeDirtyStatus === 'function'
+        ? await this.worktrees.worktreeDirtyStatus(integration.integrationPath)
+        : await this.integrationDirtyForBaseline(integration)
+      if (retryDirty.dirty) {
+        return {
+          success: false,
+          retryableByDeveloper: false,
+          error: 'baseline_refused_dirty_integration_worktree: o worktree de integração '
+            + `(${integration.integrationPath}) ficou sujo antes do retry de ambiente do baseline sob demanda `
+            + `(${retryDirty.entries.slice(0, 8).join(', ') || 'listagem indisponível'}); o 2º runBaseline foi recusado `
+            + `para não gravar test_run verde sobre ${integration.baseCommit} sem as mudanças da working tree. `
+            + 'Ação: aguardar persistBaselineCorrection commitar a correção (sessão baseline_fix ativa) ou '
+            + 'commitar/descartar a sujeira na integração, depois reexecutar.',
+        }
+      }
+      await this.environmentPreparer.prepare(integration.integrationPath)
+      baseline = await this.runBaseline(execution, execution.subtaskId, integration, source)
+    }
+    if (baseline.status !== 'passed' && this.isEnvironmentFailure(baseline)) {
+      return {
+        success: false,
+        retryableByDeveloper: false,
+        error: `O ambiente do baseline sob demanda não pôde ser preparado automaticamente: ${this.failureSummary(baseline)}`,
+      }
+    }
+    gateContext.baselineRunId = baseline.id
+    return { success: true }
   }
 
   private async runDifferentialGate(
