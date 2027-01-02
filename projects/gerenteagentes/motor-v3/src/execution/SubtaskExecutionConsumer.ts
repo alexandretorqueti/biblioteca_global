@@ -4,6 +4,7 @@ import { access } from 'node:fs/promises'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { buildPathRestrictionBriefing, buildUrgentPathRestrictionBriefing, registerBaseRepositoryPath } from '../shared/worktreeGuard.js'
+import { hasEnvironmentFailureSignature } from '../shared/failureSignature.js'
 import { buildCompletionKindBriefing, completionKindProtocolGuard } from '../shared/completionKindBriefing.js'
 import { DEV_UNCERTAINTY_INSTRUCTION } from '../shared/devUncertaintyInstruction.js'
 import type { QueueMessage } from '../queue/QueueMessage.js'
@@ -533,6 +534,12 @@ export class SubtaskExecutionConsumer {
       db: this.db,
       consoleApi: this.consoleApi,
       logger: console,
+      prepareEnvironment: () => {
+        if (!this.environmentPreparer) return Promise.resolve()
+        return this.environmentPreparer
+          .prepare(context.worktreePath ?? context.repoPath!, { allowBaseWorkspace: Boolean(context.allowBaseWorkspace) })
+          .then(() => undefined)
+      },
     }
     // task-p2-1175/s1710 (2026-12-02): o guard de recebimento só bloqueia
     // duplicata quando já existe lease vivo no instante da entrega; entre o
@@ -718,6 +725,16 @@ export class SubtaskExecutionConsumer {
     // promoção de modelo.
     if (result.transientCreateFailure) {
       await this.handleDevelopmentCreateTransient(operationId, workerSequence + 1, message, execution, context, result, false)
+      return
+    }
+    // Bloqueio 5489 / subtarefa 2760: falha de AMBIENTE persistente no gate de
+    // build/teste (preparo sob demanda + re-tentativa única já esgotados pelo
+    // run_build). NÃO é falha de capacidade do modelo nem erro de código do
+    // DEV: sem finishExecution/SUBTASK_EXECUTION_FAILED, sem queima de
+    // tentativa da cadeia, sem cooldown/promoção — bloqueio durável com
+    // recomendação específica para o operador.
+    if (result.environmentGateFailure) {
+      await this.handleEnvironmentGateFailure(operationId, workerSequence + 1, message, execution, context, result)
       return
     }
     const contextMetrics = this.loopGuards?.snapshot(context.sessionKey) ?? null
@@ -988,6 +1005,14 @@ export class SubtaskExecutionConsumer {
     // está fora; a reentrega readquire por acquire reentrante.
     if (result.transientCreateFailure) {
       await this.handleDevelopmentCreateTransient(operationId, sequence + 1, message, execution, context, result, true)
+      return false
+    }
+    // Bloqueio 5489 / subtarefa 2760 — irmão da lane normal (regra "gate
+    // corrigido num ponto, irmãos esquecidos"): a falha ambiental persistente
+    // também bloqueia com recomendação aqui, sem burn/promoção. `return false`
+    // libera a lock urgente no finally de `runUrgentLane`.
+    if (result.environmentGateFailure) {
+      await this.handleEnvironmentGateFailure(operationId, sequence + 1, message, execution, context, result)
       return false
     }
     if (!result.success) {
@@ -1628,10 +1653,10 @@ export class SubtaskExecutionConsumer {
   }
 
   private isEnvironmentFailure(run: TestRunResult): boolean {
+    // Bloqueio 5489 / subtarefa 2760: helper ÚNICO compartilhado com a primitiva
+    // run_build e o WorkerLauncher (critério "nenhuma regex duplicada").
     return run.failures.length > 0 && run.failures.every(failure =>
-      /cannot find (?:package|module)|failed to resolve import|command not found|enoent|npm error/i.test(
-        `${failure.errorType} ${failure.normalizedMessage}`,
-      ),
+      hasEnvironmentFailureSignature(`${failure.errorType} ${failure.normalizedMessage}`),
     )
   }
 
@@ -2066,6 +2091,46 @@ export class SubtaskExecutionConsumer {
   }
 
   /** Despacha o desfecho de um run abortado pelo guardrail (requeue ou bloqueio). */
+  /**
+   * Desfecho da falha de AMBIENTE persistente no gate de build/teste
+   * (bloqueio 5489 / subtarefa 2760, tarefa fix-nocode-worktree-env-5489):
+   * o run_build já preparou o worktree sob demanda e re-tentou UMA vez; a
+   * assinatura ambiental persistiu. NÃO é falha de capacidade do modelo nem
+   * erro de código do DEV — sem finishExecution, sem SUBTASK_EXECUTION_FAILED,
+   * sem incremento de tentativa, sem cooldown/promoção: bloqueio durável com
+   * recomendação específica (distinta da falha de código), sessão fechada e
+   * lease liberado para não segurar capacidade (precedente zumbi 1902).
+   */
+  private async handleEnvironmentGateFailure(
+    operationId: string,
+    sequence: number,
+    message: QueueMessage,
+    execution: SubtaskExecutionContext,
+    context: PrimitiveContext,
+    result: WorkerResult,
+  ): Promise<void> {
+    const subtaskId = execution.subtaskId
+    this.loopGuards?.finalizeRun(context.sessionKey)
+    await this.repository.closeDevelopmentSession?.(subtaskId, context.sessionId, context.sessionKey, false)
+    await this.repository.releaseDevelopmentLeaseAndWake?.(subtaskId)
+    const reason = `Falha de ambiente no worktree (gate de build/teste): ${(result.error ?? 'sem detalhe').slice(0, 3000)}. Recomendação: verificar a instalação das dependências do monorepo no worktree autorizado (npm ci na raiz com NODE_ENV=development) antes de re-executar o gate; não é falha de código do DEV nem de capacidade do modelo.`
+    const next = await this.repository.blockExecution(execution, message, reason, {
+      blockReason: 'environment_gate_failed',
+      phase: 'development_gate',
+    })
+    await this.recordEvent(message.taskId, next.type, {
+      subtaskId,
+      executionId: message.executionId,
+      success: false,
+      environmentGateFailure: true,
+    })
+    await this.log(operationId, sequence, message, {
+      phase: 'completed', outcome: 'failed', subtaskId,
+      reasonCode: 'environment_gate_failed',
+      result: { nextMessageId: next.messageId, nextMessageType: next.type, attempts: result.attempts, error: reason.slice(0, 500) },
+    })
+  }
+
   private async handleLoopAbort(
     operationId: string,
     sequence: number,
