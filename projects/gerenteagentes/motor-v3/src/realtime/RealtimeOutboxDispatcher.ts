@@ -575,9 +575,15 @@ export class RealtimeOutboxDispatcher {
             'content-type': 'application/json',
             'idempotency-key': event.eventId,
           },
+          // NUNCA enviar campos com valor null ao ingresso (incidente post-deploy
+          // batch deploy-e547d365): tarefas sem external_id partiam como
+          // `sourceTaskId: null` e o contrato compartilhado rejeitava com HTTP
+          // 400 → 20 tentativas → linha 'dead'. Omissão quando null/vazio é o
+          // mesmo padrão já usado para subtaskId aqui abaixo.
           body: JSON.stringify({
             eventId: event.eventId, occurredAt: event.createdAt, source: 'gerenteagentes-motor-v3',
-            projectId: event.projectId, taskId: event.taskId, sourceTaskId: event.sourceTaskId,
+            projectId: event.projectId, taskId: event.taskId,
+            ...((event.sourceTaskId ?? '') === '' ? {} : { sourceTaskId: String(event.sourceTaskId) }),
             ...(event.subtaskId == null ? {} : { subtaskId: event.subtaskId }),
             type: event.type,
             payload: { ...event.payload, previousStatus: event.previousStatus, status: event.status,

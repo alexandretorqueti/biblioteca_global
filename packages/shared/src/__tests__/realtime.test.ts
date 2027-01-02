@@ -18,6 +18,23 @@ const envelope = {
   payload: { counters: { total: 2, running: 1 } },
 }
 
+// Payload idêntico ao das linhas `dead` reais do incidente post-deploy
+// (batch deploy-e547d365): contadores zerados de tarefa sem external_id — o
+// emissor motor-v3 enviava `sourceTaskId: null` e o schema rejeitava com HTTP
+// 400 (attempts=20 até 'dead'). Regressão do contrato emissor×schema. O corpo
+// abaixo NÃO carrega os campos opcionais; os testes injetam null/string para
+// cobrir os três casos do critério de aceite.
+const corpoLinhaDeadProducao = {
+  eventId: "evt-dead-producao",
+  occurredAt: "2026-09-30T10:00:00.000Z",
+  source: "gerenteagentes-motor-v3",
+  projectId: 640,
+  taskId: 1500,
+  type: "task.counters.updated",
+  payload: { total: 0, pending: 0, running: 0, completed: 0, failed: 0, managedProjectId: 2 },
+}
+
+
 describe("contrato realtime do Mapa de Agentes", () => {
   it("aceita evento e snapshot de mapa válidos", () => {
     expect(realtimeIngressEventSchema.safeParse(envelope).success).toBe(true)
@@ -74,7 +91,67 @@ describe("contrato realtime do Mapa de Agentes", () => {
     expect(realtimeIngressEventSchema.safeParse({ ...envelope, occurredAt: "" }).success).toBe(false)
   })
 
-  it("aceita todos os tipos de evento do catálogo", () => {
+  // Regressão do incidente post-deploy batch deploy-e547d365 (linhas `dead`
+  // reais): o emissor motor-v3 enviava `sourceTaskId`/`subtaskId` null para
+  // tarefas sem external_id e o ingresso respondia HTTP 400. O contrato agora
+  // aceita nullish nesses campos e normaliza para ausente (valor undefined no
+  // resultado parseado — JSON.stringify omite; nunca propaga null ao envelope).
+  it("aceita sourceTaskId/subtaskId ausente, null ou string normalizando para ausente", () => {
+    const semCampo = realtimeIngressEventSchema.safeParse(envelope)
+    expect(semCampo.success).toBe(true)
+    if (semCampo.success) {
+      expect(semCampo.data.sourceTaskId).toBeUndefined()
+      expect(semCampo.data.subtaskId).toBeUndefined()
+    }
+
+    const comNull = realtimeIngressEventSchema.safeParse({ ...envelope, sourceTaskId: null, subtaskId: null })
+    expect(comNull.success).toBe(true)
+    if (comNull.success) {
+      // Normalizado para ausente — nunca propaga null ao envelope dos clientes.
+      expect(comNull.data.sourceTaskId).toBeUndefined()
+      expect(comNull.data.subtaskId).toBeUndefined()
+      expect(JSON.parse(JSON.stringify(comNull.data))).not.toHaveProperty("sourceTaskId")
+      expect(JSON.parse(JSON.stringify(comNull.data))).not.toHaveProperty("subtaskId")
+    }
+
+    const withString = realtimeIngressEventSchema.safeParse({ ...envelope, sourceTaskId: "task-1500", subtaskId: "s-9" })
+    expect(withString.success).toBe(true)
+    if (withString.success) {
+      expect(withString.data.sourceTaskId).toBe("task-1500")
+      expect(withString.data.subtaskId).toBe("s-9")
+    }
+
+    const comNumero = realtimeIngressEventSchema.safeParse({ ...envelope, subtaskId: 7 })
+    expect(comNumero.success).toBe(true)
+    if (comNumero.success) expect(comNumero.data.subtaskId).toBe(7)
+  })
+
+  it("rejeita valores inválidos não-nulos em sourceTaskId/subtaskId (defesa preservada)", () => {
+    // Tipos fora do domínio continuam rejeitados — a tolerância é só a null.
+    expect(realtimeIngressEventSchema.safeParse({ ...envelope, sourceTaskId: 42 }).success).toBe(false)
+    expect(realtimeIngressEventSchema.safeParse({ ...envelope, sourceTaskId: {} }).success).toBe(false)
+    expect(realtimeIngressEventSchema.safeParse({ ...envelope, subtaskId: 0 }).success).toBe(false)
+    expect(realtimeIngressEventSchema.safeParse({ ...envelope, subtaskId: -3 }).success).toBe(false)
+    expect(realtimeIngressEventSchema.safeParse({ ...envelope, subtaskId: "" }).success).toBe(false)
+  })
+
+  it("aceita payload idêntico às linhas dead reais (sourceTaskId null → ok no contrato)", () => {
+    // Evidência invertida das linhas `dead` do batch deploy-e547d365: o mesmo
+    // corpo que antes recebia HTTP 400 agora passa e normaliza os campos.
+    const comNull = realtimeIngressEventSchema.safeParse({ ...corpoLinhaDeadProducao, sourceTaskId: null, subtaskId: null })
+    expect(comNull.success).toBe(true)
+    if (comNull.success) {
+      expect(comNull.data.sourceTaskId).toBeUndefined()
+      expect(comNull.data.subtaskId).toBeUndefined()
+      expect(comNull.data.payload).toMatchObject({ total: 0, managedProjectId: 2 })
+    }
+    // O emissor corrigido omite os campos — também aceito.
+    expect(realtimeIngressEventSchema.safeParse(corpoLinhaDeadProducao).success).toBe(true)
+    // Com external_id presente continua válido.
+    expect(realtimeIngressEventSchema.safeParse({ ...corpoLinhaDeadProducao, sourceTaskId: "task-p2-1500" }).success).toBe(true)
+  })
+
+it("aceita todos os tipos de evento do catálogo", () => {
     const eventTypes = [
       "task.created", "task.updated", "task.deleted", "task.status.changed", "task.counters.updated",
       "subtask.created", "subtask.updated", "subtask.deleted", "subtask.status.changed",
