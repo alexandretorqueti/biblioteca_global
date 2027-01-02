@@ -49,6 +49,16 @@ import {
   avaliarReverifySetup,
   type ProjectLayout as SetupProjectLayout,
 } from './setup-reverify-espelho';
+// task-p2-1450 caso 1420 (subtarefa 2): consumo da projeção do motor
+// "aguardando tarefa urgente" (urgentDrainWaits do by-status). A regra é
+// derivada NO MOTOR — aqui só normaliza o wire e cruza com a fila de retenção.
+import {
+  criarProjeccaoAguardandoUrgenteVazia,
+  motivoAguardandoUrgenteParaTarefa,
+  parsearProjeccaoAguardandoUrgente,
+  type AwaitingUrgentTaskMotivo,
+  type ProjeccaoAguardandoUrgente,
+} from './awaiting-urgent-task-view';
 import {
   tarefas,
   tarefaDependencias,
@@ -2930,6 +2940,13 @@ export class GerenteAgentesService {
     const contextoMetricsPara = (tarefaId: number) =>
       metricasPorTarefa.get(tarefaId) ?? { toolResultCharsTotal: null, estimatedPromptTokensMax: null };
 
+    // task-p2-1450 caso 1420 (subtarefa 2): motivo "aguardando tarefa urgente"
+    // lido da PROJEÇÃO DO MOTOR (by-status → urgentDrainWaits + capacityWaitQueue).
+    // Uma única chamada por listagem (nada por tarefa); sem lock urgente vivo ou
+    // com motor legado a projeção é vazia e cada tarefa recebe `null` —
+    // level-triggered, o campo se limpa sozinho ao liberar o lock.
+    const esperaUrgente = await this.projeccaoAguardandoUrgentePorTarefa();
+
     // Para cada tarefa, busca o status calculado pelo motor
     const tarefasComStatus = await Promise.all(
       tarefasLista.map(async (tarefa) => {
@@ -2955,12 +2972,17 @@ export class GerenteAgentesService {
               contextMetrics: contextoMetricsPara(Number(tarefa.id)),
               ...(motorTask.recoveryEligibility !== undefined ? { recoveryEligibility: motorTask.recoveryEligibility } : {}),
               ...(motorTask.capacityWait !== undefined ? { capacityWait: motorTask.capacityWait } : {}),
+              awaitingUrgentTask: motivoAguardandoUrgenteParaTarefa(
+                esperaUrgente,
+                Number(tarefa.id),
+                tarefa.externalId,
+              ),
             };
           }
         } catch {
           // Se falhar, usa status padrão (fallback)
         }
-        return { ...anexarDependencias(tarefa), ...this.camposTarefaVisiveis(tarefa), ...origemPara(tarefa), status: 'planned', subtaskCount: 0, contextMetrics: contextoMetricsPara(Number(tarefa.id)), recoveryEligibility: null, capacityWait: null };
+        return { ...anexarDependencias(tarefa), ...this.camposTarefaVisiveis(tarefa), ...origemPara(tarefa), status: 'planned', subtaskCount: 0, contextMetrics: contextoMetricsPara(Number(tarefa.id)), recoveryEligibility: null, capacityWait: null, awaitingUrgentTask: motivoAguardandoUrgenteParaTarefa(esperaUrgente, Number(tarefa.id), tarefa.externalId) };
       }),
     );
     
@@ -3126,6 +3148,25 @@ export class GerenteAgentesService {
       }]));
     } catch {
       return new Map();
+    }
+  }
+
+  /**
+   * task-p2-1450 caso 1420 (subtarefa 2): projeção "aguardando tarefa urgente"
+   * para as respostas da API. Lê `GET /api/motor/tasks/by-status` UMA vez (o
+   * mesmo endpoint do poller) e delega toda a interpretação a
+   * `parsearProjeccaoAguardandoUrgente` — a regra (lock `urgente-*` vivo ×
+   * retenção por dreno) é derivada no motor, nunca re-derivada aqui.
+   * Fail-open: motor offline, payload legado sem `urgentDrainWaits` ou shape
+   * inesperado → projeção vazia (campo `null` por tarefa, shape anterior intacto).
+   */
+  private async projeccaoAguardandoUrgentePorTarefa(): Promise<ProjeccaoAguardandoUrgente> {
+    try {
+      const resp = await this.motorRequest('GET', '/api/motor/tasks/by-status', null, this.motorHttpUrl);
+      if (!resp.ok) return criarProjeccaoAguardandoUrgenteVazia();
+      return parsearProjeccaoAguardandoUrgente(JSON.parse(resp.body));
+    } catch {
+      return criarProjeccaoAguardandoUrgenteVazia();
     }
   }
 
@@ -5684,6 +5725,7 @@ export class GerenteAgentesService {
         planReview = null;
       }
       
+      const esperaUrgente = await this.projeccaoAguardandoUrgentePorTarefa();
       return { 
         motorId, 
         exists: true, 
@@ -5715,6 +5757,15 @@ export class GerenteAgentesService {
           promotionConflictAnalysis: motorTask.promotionConflictAnalysis ?? null,
           recoveryEligibility: motorTask.recoveryEligibility ?? null,
           capacityWait: motorTask.capacityWait ?? null,
+          // task-p2-1450 caso 1420 (subtarefa 2): campo ADITIVO com o motivo
+          // "aguardando tarefa urgente" da projeção do motor (by-status →
+          // urgentDrainWaits × fila de retenção). null quando não há urgente
+          // viva segurando dreno — some sozinho ao liberar o lock.
+          awaitingUrgentTask: motivoAguardandoUrgenteParaTarefa(
+            esperaUrgente,
+            tarefaId,
+            tarefa.externalId,
+          ) as AwaitingUrgentTaskMotivo | null,
           dependsOnTaskIds: dependenciasIds,
           dependencias,
           // Última revisão de plano da tarefa (task_plan_reviews) — campo
