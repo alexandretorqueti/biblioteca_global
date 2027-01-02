@@ -8,7 +8,10 @@ vi.mock('node:http', () => ({ request: vi.fn() }));
 
 import { request as httpsRequest } from 'node:https';
 import { request as httpRequest } from 'node:http';
-import { GerenteAgentesService } from '../gerenteagentes.service';
+import {
+  DERIVED_TASK_STATUS_VALUES,
+  GerenteAgentesService,
+} from '../gerenteagentes.service';
 
 function requestMock(): ReturnType<typeof vi.fn> {
   return vi.fn((_options: Record<string, unknown>, callback: (res: IncomingMessage) => void) => {
@@ -17,6 +20,23 @@ function requestMock(): ReturnType<typeof vi.fn> {
       statusCode: 200,
       on: vi.fn((event: string, handler: (chunk?: string) => void) => {
         if (event === 'data') setImmediate(() => handler(JSON.stringify({ id: 'task-1', status: 'blocked' })));
+        if (event === 'end') setImmediate(() => handler());
+      }),
+    } as unknown as IncomingMessage;
+    setImmediate(() => callback(response));
+    return { on: vi.fn(), write: vi.fn(), end: vi.fn(), destroy: vi.fn() };
+  });
+}
+
+/** Mock do motor com corpo configurável (casos de regressão de status canônico). */
+function requestMockComCorpo(corpo: Record<string, unknown>): ReturnType<typeof vi.fn> {
+  const body = JSON.stringify(corpo);
+  return vi.fn((_options: Record<string, unknown>, callback: (res: IncomingMessage) => void) => {
+    const response = {
+      setEncoding: vi.fn(),
+      statusCode: 200,
+      on: vi.fn((event: string, handler: (chunk?: string) => void) => {
+        if (event === 'data') setImmediate(() => handler(body));
         if (event === 'end') setImmediate(() => handler());
       }),
     } as unknown as IncomingMessage;
@@ -292,5 +312,34 @@ describe('GerenteAgentesService — motor-detail', () => {
       maxRework: null,
       hardTimeoutMs: null,
     });
+  });
+
+  // ---- tarefa "Detecção automática de Erro", subtarefa 1 ----
+  // Regressão do vazamento `status || 'pending'` no motor-detail:
+  // o detalhe nunca pode devolver task.status fora dos 15 valores canônicos.
+  it('devolve status canônico planned quando o motor omite o campo', async () => {
+    vi.mocked(httpRequest).mockImplementation(requestMockComCorpo({ id: 'task-1' }) as never);
+    vi.mocked(httpsRequest).mockImplementation(requestMockComCorpo({ id: 'task-1' }) as never);
+
+    const detail = await novoDetail(novoService());
+
+    expect(detail.task.status).toBe('planned');
+    expect(DERIVED_TASK_STATUS_VALUES).toContain(detail.task.status);
+  });
+
+  it('devolve status canônico planned quando o motor envia valor inválido (ex.: pending)', async () => {
+    vi.mocked(httpRequest).mockImplementation(
+      requestMockComCorpo({ id: 'task-1', status: 'pending' }) as never,
+    );
+    vi.mocked(httpsRequest).mockImplementation(
+      requestMockComCorpo({ id: 'task-1', status: 'pending' }) as never,
+    );
+
+    const detail = await novoDetail(novoService());
+
+    // Lição registrada no ponto corrigido do service: 'pending' nunca foi
+    // status de TAREFA — consumidor que lia este vazamento disparava a chamada
+    // GET /tarefas-com-status?status=pending que respondia 400.
+    expect(detail.task.status).toBe('planned');
   });
 });
