@@ -217,6 +217,15 @@ describe(`realtime outbox — cenário canônico 1409 (dreno backlog + supersede
     const updateSupersede = sqlCapturado.find(s => s.includes("SET o.delivery_status = 'superseded'")) ?? ''
     expect(String(updateSupersede)).toContain("NOT IN ('published', 'superseded', 'dead')")
 
+    // Guarda de isolamento (bloqueio 1556 / deploy-ccbdedca): o named lock do supersede é
+    // escopado por DATABASE() — a scratch DB deste teste NÃO compete com o dispatcher de
+    // produção nem com gates concorrentes no MESMO servidor MySQL (named lock é global do
+    // servidor). Com nome fixo, o sweep best-effort era pulado (GET_LOCK timeout 0 →
+    // acquired=0) quando outra sessão o segurava, e o UPDATE acima vinha vazio ('').
+    const lockSql = String(sqlCapturado.find(s => s.includes('GET_LOCK')) ?? '')
+    expect(lockSql).toContain('DATABASE()')
+    expect(lockSql).toContain('gerenteagentes_realtime_outbox_supersede:')
+
     // 2) Gate ANTIGO reproduzido em SQL puro sobre backlog semeado SEM supersede: deadlock head-of-line volta.
     const taskIdRevertido = await seedTarefaCanonica(pool!)
     const [selecaoPreCorrecao] = await pool!.query<Array<{ event_id: string }>>(

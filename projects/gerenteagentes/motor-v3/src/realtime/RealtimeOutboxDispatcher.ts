@@ -711,9 +711,16 @@ export class RealtimeOutboxDispatcher {
       let locked = false
       try {
         await connection.beginTransaction()
-        // Lock global barato para instâncias paralelas (blue/green): só uma faz o sweep.
+        // Lock barato para instâncias paralelas (blue/green) que COMPARTILHAM o mesmo
+        // database: só uma faz o sweep. Escopado por DATABASE() porque o named lock do
+        // MySQL é GLOBAL DO SERVIDOR: com nome fixo, o sweep best-effort de um teste em
+        // scratch DB (ou de outro projeto no mesmo servidor) era pulado sempre que a
+        // produção ou um gate concorrente segurava o lock no mesmo instante (GET_LOCK
+        // timeout 0 → acquired=0), quebrando a regressão determinística de supersede
+        // (bloqueio 1556 / deploy-ccbdedca: "expected '' to contain 'NOT IN (...'").
+        // Blue/green usam o mesmo database → mesmo nome → coordenação preservada.
         const [lockRows] = await connection.query<Array<RowDataPacket & { acquired: number }>>(
-          'SELECT GET_LOCK(?, 0) AS acquired', ['gerenteagentes_realtime_outbox_supersede'],
+          "SELECT GET_LOCK(CONCAT('gerenteagentes_realtime_outbox_supersede:', DATABASE()), 0) AS acquired",
         )
         locked = Number(lockRows[0]?.acquired ?? 0) === 1
         if (!locked) { await connection.rollback(); return }
@@ -763,7 +770,7 @@ export class RealtimeOutboxDispatcher {
         }
         await connection.commit()
       } finally {
-        try { if (locked) await connection.query('SELECT RELEASE_LOCK(?)', ['gerenteagentes_realtime_outbox_supersede']) } catch { /* lock será liberada no disconnect */ }
+        try { if (locked) await connection.query("SELECT RELEASE_LOCK(CONCAT('gerenteagentes_realtime_outbox_supersede:', DATABASE()))") } catch { /* lock será liberada no disconnect */ }
         connection.release()
       }
     } catch (error) {
