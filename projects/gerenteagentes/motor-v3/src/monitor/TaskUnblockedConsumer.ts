@@ -576,12 +576,22 @@ export class TaskUnblockedConsumer {
           GROUP BY repo_path, base_branch, requested_commit`,
         memberTaskIds,
       )
-      for (const group of groups) {
+      const baseCorrelationId = source.correlationId ?? source.messageId
+      for (const [groupIndex, group] of groups.entries()) {
+        // Bloqueio 5533 (lote deploy-7aa69ef2, tarefa 1548): com 2+ grupos de
+        // commits distintos no mesmo lote, dispatches que compartilham o
+        // correlationId colidem na unique (type, task_id, correlation_id) do
+        // outbox → errno 1062 → rollback da reativação INTEIRA (o request
+        // failed nunca volta a pending). Sufixo determinístico por grupo
+        // preserva a dedup lógica (redelivery) e o rastreio (causationId).
+        const correlationId = groups.length > 1
+          ? `${baseCorrelationId}-g${groupIndex + 1}`
+          : baseCorrelationId
         const dispatch = createQueueMessage({
           type: 'DEPLOY_BATCH_DISPATCH_REQUESTED',
           taskId: String(databaseTaskId),
           executionId: `deploy-dispatch-monitor-${Date.now()}-${randomUUID()}`,
-          correlationId: source.correlationId ?? source.messageId,
+          correlationId,
           causationId: source.messageId,
           payload: { repository: group.repo_path, baseBranch: group.base_branch, expectedCommit: group.requested_commit },
         })

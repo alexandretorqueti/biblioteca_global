@@ -93,6 +93,16 @@ export async function listActivePlanReviewLeasesByProject(db: PlanReviewLeaseDb,
   return Number.isFinite(raw) && raw >= 0 ? raw : 0
 }
 
+// ---------------------------------------------------------------------------
+// postdeploy-28183c12 / subtarefa 2: SQL extraído como constante exportada para
+// que os testes exercitem EXATAMENTE as consultas desta decisão (o harness dos
+// testes faz match por fragmentos; string única = contrato auditável). Sem isso
+// um refactor pudesse mover o SQL sem nenhum teste notar.
+export const PLAN_REVIEW_PROJECT_LIMIT_SQL = `SELECT CAST(JSON_UNQUOTE(valor) AS UNSIGNED) AS limite FROM motor_configuracoes WHERE chave = 'motor.max_workers_per_project' LIMIT 1`
+
+/** Contagens do domínio de vaga da revisão de plano (subtarefa 2, caso i/ii). */
+export const PLAN_REVIEW_PROJECT_COUNTS_SQL = `SELECT (SELECT COUNT(*) FROM subtarefas s INNER JOIN tarefas t ON t.id = s.tarefa_id INNER JOIN projetos_captados p ON p.id = t.projeto_id WHERE p.slug = ? AND s.status IN ('running', 'delivered', 'verifying')) AS active_subtasks, (SELECT COUNT(*) FROM motor_active_executions e INNER JOIN tarefas t ON t.id = e.tarefa_id INNER JOIN projetos_captados p ON p.id = t.projeto_id WHERE p.slug = ? AND e.phase IN ('review', 'plan_review') AND e.expires_at > NOW()) AS active_reviews`
+
 /**
  * Decide se o projeto tem vaga para mais uma sessão revisora de plano.
  * Espelho de `reviewProjectCapacityDecision` com UMA diferença deliberada:
@@ -109,23 +119,12 @@ export async function planReviewProjectCapacityDecision(
   db: PlanReviewLeaseDb,
   input: { projectSlug: string },
 ): Promise<PlanReviewProjectCapacityDecision> {
-  const [limitRows] = await db.query(
-    `SELECT CAST(JSON_UNQUOTE(valor) AS UNSIGNED) AS limite
-       FROM motor_configuracoes WHERE chave = 'motor.max_workers_per_project' LIMIT 1`,
-  ) as [unknown, unknown]
+  const [limitRows] = await db.query(PLAN_REVIEW_PROJECT_LIMIT_SQL) as [unknown, unknown]
   const rawLimit = Number(rowsOf(limitRows)[0]?.limite)
   const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.floor(rawLimit) : PLAN_REVIEW_PROJECT_LIMIT_DEFAULT
 
   const [countRows] = await db.query(
-    `SELECT
-       (SELECT COUNT(*) FROM subtarefas s
-          INNER JOIN tarefas t ON t.id = s.tarefa_id
-          INNER JOIN projetos_captados p ON p.id = t.projeto_id
-         WHERE p.slug = ? AND s.status IN ('running', 'delivered', 'verifying')) AS active_subtasks,
-       (SELECT COUNT(*) FROM motor_active_executions e
-          INNER JOIN tarefas t ON t.id = e.tarefa_id
-          INNER JOIN projetos_captados p ON p.id = t.projeto_id
-         WHERE p.slug = ? AND e.phase IN ('review', 'plan_review') AND e.expires_at > NOW()) AS active_reviews`,
+    PLAN_REVIEW_PROJECT_COUNTS_SQL,
     [input.projectSlug, input.projectSlug],
   ) as [unknown, unknown]
   const row = rowsOf(countRows)[0] ?? {}

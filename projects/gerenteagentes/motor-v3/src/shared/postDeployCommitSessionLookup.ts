@@ -1,15 +1,25 @@
 /**
  * Lookup determinístico de sessão pós-deploy existente por commit + matriz de
- * decisão pura (tarefa task-p2-1463, subtarefa 1).
+ * decisão pura (tarefa task-p2-1463, subtarefa 1; estendido pela corretiva
+ * postdeploy-3ad93856 / sub 2 — independência do slug do modelo na cadeia de
+ * capacidade).
  *
  * Antes de abrir uma nova sessão de verificação pós-deploy para um commit, o
- * motor deve consultar se já existe outra verificação (outro `batch_id`) para
- * o mesmo `deploy_batches.expected_commit` com chave de sessão conhecida e
- * decidir, de forma pura e auditável, se:
+ * motor deve consultar se já existe outra verificação para o mesmo
+ * `deploy_batches.expected_commit` com chave de sessão conhecida — em OUTRO
+ * batch OU no PRÓPRIO batch corrente (`includeCurrentBatch`) — e decidir, de
+ * forma pura e auditável, se:
  * - `attach_and_wait`: sessão viva (`alive`) — apenas pluga e aguarda;
  * - `send_redo_verdict_message`: sessão parada (`done`) — pede para reenviar o veredicto;
  * - `send_retry_analysis_message`: sessão parada (`done`) com status anterior `'inconclusive'` — pede nova tentativa de análise;
  * - `create_new`: sem candidato, sessão morta (`dead`/404) ou incerta (`unknown`) — jamais envia mensagem para 404/unknown.
+ *
+ * A independência da troca de modelo (slug embutido na sessionKey) vive AQUI,
+ * no lookup por COMMIT — nunca no formato da chave (critério 5): a key gerada
+ * com o modelo corrente pode diferir da persistida, mas enquanto houver linha
+ * do mesmo commit com lease de intenção vencida ela é candidata, e a sonda +
+ * matriz decidem plugar/reaproveitar/criar. O resgate de veredito órfão segue
+ * reconstruindo a key via buildMonitorSessionKey (formato inalterado).
  *
  * Sem nova migration: usa somente colunas já existentes de
  * `motor_postdeploy_verifications` e `deploy_batches`.
@@ -27,7 +37,7 @@ export type PostDeployVerificationStatus =
   | 'inconclusive'
   | 'failed'
 
-/** Linha candidata retornada pelo lookup cross-batch por commit. */
+/** Linha candidata retornada pelo lookup por commit (cross-batch ou mesmo batch). */
 export interface PostDeployCommitSessionCandidate {
   batchId: string
   expectedCommit: string
@@ -72,24 +82,23 @@ export interface FindPostDeploySessionsByCommitInput {
   pool: PostDeployCommitSessionQueryExecutor
   expectedCommit: string
   excludeBatchId: string
+  /** Quando true NÃO exclui o batch corrente — sessões anteriores do PRÓPRIO lote (lease vencida) também são candidatas (corretiva postdeploy-3ad93856 / sub 2). Default false = comportamento histórico cross-batch idêntico. */
+  includeCurrentBatch?: boolean
   fallbackAgentId?: string | null
 }
 
-/**
- * Consulta SQL explícita (sem `SELECT *`) para localizar sessões pós-deploy
- * anteriores do mesmo `expected_commit`, excluindo o `batch_id` corrente e
- * ordenando por recência.
- *
- * Guarda canônica (mesma disciplina de `CREMATION_NO_LIVE_OWNER_SQL` e dos
- * scans de retomada — subtarefa 4/R3, teste (c.3)): linhas com **lease de
- * intenção viva** (`intent_lease_expires_at > NOW()`, migration 0142) estão em
- * CLAIM EM ANDAMENTO — outro processo está exatamente agora criando/registrando
- * a sessão delas. Adotá-las como candidato abriria uma segunda sessão em
- * paralelo à claimed ou re-pendenciaria linha de dono vivo; quem decide a
- * corrida claim×gate é SEMPRE o próprio CAS. Por isso o lookup as exclui:
- * candidato só existe quando não há intenção vigente.
- */
-export const POST_DEPLOY_COMMIT_SESSION_LOOKUP_SQL = `SELECT
+/** Guarda canônica de lease de intenção viva (migration 0142) — sempre presente. */
+export const POST_DEPLOY_COMMIT_INTENT_LEASE_GUARD_SQL = '(pv.intent_lease_expires_at IS NULL OR pv.intent_lease_expires_at < NOW())'
+
+/** Cláusula de escopo por batch vazia no modo mesmo-batch; `<> ?` no modo cross-batch. */
+function buildScopeClause(includeCurrentBatch: boolean): string {
+  return includeCurrentBatch ? '' : '\n  AND pv.batch_id <> ?'
+}
+
+/** Monta a SQL completa conforme o modo (cross-batch histórico vs mesmo-batch incluído). */
+export function buildPostDeployCommitSessionLookupSql(input: { includeCurrentBatch?: boolean } = {}): string {
+  const scope = buildScopeClause(input.includeCurrentBatch === true)
+  return `SELECT
   pv.batch_id AS batch_id,
   db.expected_commit AS expected_commit,
   COALESCE(NULLIF(pv.monitor_session_key, ''), NULLIF(pv.session_key_expected, '')) AS session_key,
@@ -98,11 +107,14 @@ export const POST_DEPLOY_COMMIT_SESSION_LOOKUP_SQL = `SELECT
   pv.updated_at AS updated_at
 FROM motor_postdeploy_verifications pv
 INNER JOIN deploy_batches db ON db.batch_id = pv.batch_id
-WHERE db.expected_commit = ?
-  AND pv.batch_id <> ?
+WHERE db.expected_commit = ?${scope}
   AND COALESCE(NULLIF(pv.monitor_session_key, ''), NULLIF(pv.session_key_expected, '')) IS NOT NULL
-  AND (pv.intent_lease_expires_at IS NULL OR pv.intent_lease_expires_at < NOW())
+  AND ${POST_DEPLOY_COMMIT_INTENT_LEASE_GUARD_SQL}
 ORDER BY pv.updated_at DESC, pv.batch_id DESC`
+}
+
+/** SQL canônico do caminho cross-batch histórico (mesmo-batch NÃO incluído). */
+export const POST_DEPLOY_COMMIT_SESSION_LOOKUP_SQL = buildPostDeployCommitSessionLookupSql({})
 
 interface RawLookupRow {
   batch_id?: unknown
@@ -114,36 +126,47 @@ interface RawLookupRow {
 }
 
 /**
- * Executa o lookup cross-batch por commit e normaliza os candidatos derivando
- * `agentId` a partir de `sessionKey` via `resolveAgentIdFromSessionKey` (R4).
+ * Normaliza uma linha crua em candidato derivando `agentId` da própria chave via
+ * `resolveAgentIdFromSessionKey` (regra R4). A mesma resolução vale para os dois
+ * caminhos de escopo — a sonda da candidata usa sempre o agente DERIVADO DA KEY,
+ * nunca um agente fixo do registro da tarefa.
  */
+function normalizeCandidate(raw: RawLookupRow, fallbackAgentId: string | null | undefined): PostDeployCommitSessionCandidate | null {
+  const batchId = String(raw.batch_id ?? '').trim()
+  const sessionKey = String(raw.session_key ?? '').trim()
+  if (!batchId || !sessionKey) return null
+  return {
+    batchId,
+    expectedCommit: String(raw.expected_commit ?? '').trim(),
+    sessionKey,
+    agentId: resolveAgentIdFromSessionKey(sessionKey, fallbackAgentId),
+    status: String(raw.status ?? '').trim().toLowerCase(),
+    hasVerdict: Boolean(raw.has_verdict),
+    updatedAt: (raw.updated_at as Date | string | null | undefined) ?? null,
+  }
+}
+
+/** Guarda canônica de lease de intenção viva (migration 0142): linhas com lease VIVA estão em CLAIM EM ANDAMENTO — outro processo está exatamente agora criando/registrando a sessão delas. Adotá-las abriria segunda sessão paralela à claimed ou re-pendenciaria linha de dono vivo; quem decide a corrida claim×gate é SEMPRE o próprio CAS. A intenção VIVA da execução corrente nunca é candidata dela mesma por esta mesma guarda (recordPostDeployIntent renova `intent_lease_expires_at` enquanto o dono aguarda). */
+
+/** Executa o lookup por commit e normaliza os candidatos derivando `agentId` via `resolveAgentIdFromSessionKey` (R4). */
 export async function findPostDeploySessionsByCommit(
   input: FindPostDeploySessionsByCommitInput,
 ): Promise<PostDeployCommitSessionCandidate[]> {
   const expectedCommit = String(input.expectedCommit ?? '').trim()
-  const excludeBatchId = String(input.excludeBatchId ?? '').trim()
   if (!expectedCommit) return []
 
-  const [rawRows] = await input.pool.query(POST_DEPLOY_COMMIT_SESSION_LOOKUP_SQL, [
-    expectedCommit,
-    excludeBatchId,
-  ])
+  const includeCurrentBatch = input.includeCurrentBatch === true
+  const params: unknown[] = [expectedCommit]
+  if (!includeCurrentBatch) params.push(String(input.excludeBatchId ?? '').trim())
+
+  const sql = buildPostDeployCommitSessionLookupSql({ includeCurrentBatch })
+  const [rawRows] = await input.pool.query(sql, params)
   if (!Array.isArray(rawRows)) return []
 
   const candidates: PostDeployCommitSessionCandidate[] = []
   for (const raw of rawRows as RawLookupRow[]) {
-    const batchId = String(raw.batch_id ?? '').trim()
-    const sessionKey = String(raw.session_key ?? '').trim()
-    if (!batchId || !sessionKey) continue
-    candidates.push({
-      batchId,
-      expectedCommit: String(raw.expected_commit ?? expectedCommit).trim(),
-      sessionKey,
-      agentId: resolveAgentIdFromSessionKey(sessionKey, input.fallbackAgentId),
-      status: String(raw.status ?? '').trim().toLowerCase(),
-      hasVerdict: Boolean(raw.has_verdict),
-      updatedAt: (raw.updated_at as Date | string | null | undefined) ?? null,
-    })
+    const candidate = normalizeCandidate(raw, input.fallbackAgentId)
+    if (candidate) candidates.push(candidate)
   }
   return candidates
 }

@@ -221,7 +221,11 @@ export class WorkerActivityService {
     try {
       postDeployPipelineActive = (await resolvePostDeployGate(this.pool)).active
     } catch {
-      postDeployPipelineActive = false
+      // Fail-open alinhado ao PostDeployVerifier.pipelineIsIdleForPostDeploy:
+      // sem a decisão do gate NÃO se pode afirmar pipeline ativo — degrada para
+      // repouso (active=true), o card cai para 'idle' em vez de pintar
+      // 'waiting_motor' com base numa consulta que falhou.
+      postDeployPipelineActive = true
     }
     if (!postDeployPipelineActive && waiting.length > 0) {
       // Motor trabalhando + verificação pendente/yieldada ⇒ o card mostra a
