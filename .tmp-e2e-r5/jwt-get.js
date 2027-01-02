@@ -1,0 +1,1 @@
+// GET plan-review-config no container green API — JWT curto trocado via IA_LOCAL_TOKEN lido do env file da Biblioteca montado em /data/workspace/projects/codigofonte/biblioteca-global/.env. Não imprime segredo nem JWT. Roda DENTRO do container: docker cp p/ tmp + node --input-type=commonjs < arquivo. Bearer montado em partes (regra anti-masquer TOOLS.md).
