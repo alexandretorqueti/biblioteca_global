@@ -77,6 +77,20 @@ export class CrudController {
   @ApiParam({ name: "resource", description: "Resource do schema do projeto (ex.: briefs, jobs, pecas)." })
   @ApiQuery({ name: "page", required: false, schema: { type: "integer" } })
   @ApiQuery({ name: "pageSize", required: false, schema: { type: "integer" } })
+  @ApiQuery({
+    name: "limit",
+    required: false,
+    schema: { type: "integer" },
+    description:
+      "Alias educativo de pageSize (idioma REST limit/offset); o contrato canônico é page/pageSize. Ignorado como alias quando a tabela possui coluna 'limit' real.",
+  })
+  @ApiQuery({
+    name: "offset",
+    required: false,
+    schema: { type: "integer" },
+    description:
+      "Alias educativo com derivação de page = floor(offset/pageSize)+1; o contrato canônico é page/pageSize. Ignorado como alias quando a tabela possui coluna 'offset' real.",
+  })
   @ApiQuery({ name: "search", required: false, schema: { type: "string" } })
   @ApiQuery({
     name: "orderBy",

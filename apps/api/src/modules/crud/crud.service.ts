@@ -79,6 +79,17 @@ const PERFIS_PODEM_CRIAR: readonly string[] = ["admin", "gerente", "operador"]
 export interface CrudListParams {
   page?: number
   pageSize?: number
+  /**
+   * Alias educativo de `pageSize` (idioma REST limit/offset). Só compete como
+   * paginação quando `pageSize` está ausente E a tabela-resolvedora não possui
+   * coluna homônima real (match de coluna vence — mesma política ordem→seq).
+   */
+  limit?: number
+  /**
+   * Alias derivado: vira página via `floor(offset / pageSizeEfetivo) + 1`
+   * quando `page` está ausente E a tabela não possui coluna `offset` real.
+   */
+  offset?: number
   /** Busca textual: OR LIKE case-insensível nas colunas de texto (text/varchar). */
   search?: string
   /** Filtros por coluna (valores de query string). */
@@ -256,8 +267,17 @@ export class CrudService {
     if (resource !== VIRTUAL_RESOURCE_OPENCLAW_AGENTES) {
       throw new NotFoundException("Resource não encontrado")
     }
-    const page = params.page ?? 1
-    const pageSize = Math.min(params.pageSize ?? 100, 100)
+    // Resource virtual: não há tabela, então limit/offset são SEMPRE aliases
+    // (mesma extração/validação do listar, com os defaults próprios do virtual).
+    const aliasPag = this.extrairAliasLimitOffset(null, params.filters)
+    const limiteAlias = this.aliasPaginacaoDe(params.limit, aliasPag.limit, "limit")
+    const deslocamentoAlias = this.aliasPaginacaoDe(params.offset, aliasPag.offset, "offset")
+    const pageSize = Math.min(params.pageSize ?? limiteAlias ?? 100, 100)
+    const page =
+      params.page ??
+      (deslocamentoAlias !== undefined
+        ? Math.floor(deslocamentoAlias / pageSize) + 1
+        : 1)
     if (page < 1 || pageSize < 1) {
       throw new BadRequestException("Paginação inválida")
     }
@@ -366,6 +386,70 @@ export class CrudService {
     }
 
     throw new BadRequestException(`Coluna desconhecida: ${nome}`)
+  }
+
+  /**
+   * Coluna homônima real da tabela: dupla checagem igual à do alias ordem→seq
+   * (chave drizzle em getTableColumns E col.name snake_case). Se existir, o
+   * parâmetro continua sendo filtro de coluna — nunca paginação.
+   */
+  private temColunaGenuina(tabela: MySqlTable, nome: string): boolean {
+    const colunas = getTableColumns(tabela) as Record<string, Column>
+    if (colunas[nome]) return true
+    return Object.values(colunas).some((col) => col.name === nome)
+  }
+
+  /**
+   * Extrai os aliases educativos limit/offset de `filters` quando a tabela
+   *-resolvedora NÃO possui coluna homônima real (tabela=null → sempre alias,
+   * usado pelo resource virtual). Não muta o objeto do chamador: clona antes
+   * de remover as chaves consumidas. Valores violadores → 400 'Paginação
+   * inválida' (inteiros; limit em [1,100]; offset >= 0).
+   */
+  private extrairAliasLimitOffset(
+    tabela: MySqlTable | null,
+    filters: Record<string, string>,
+  ): { filters: Record<string, string>; limit?: number; offset?: number } {
+    const podeAliasLimit = !tabela || !this.temColunaGenuina(tabela, "limit")
+    const podeAliasOffset = !tabela || !this.temColunaGenuina(tabela, "offset")
+    const temLimit = podeAliasLimit && filters.limit !== undefined
+    const temOffset = podeAliasOffset && filters.offset !== undefined
+    if (!temLimit && !temOffset) {
+      return { filters }
+    }
+    const restantes = { ...filters }
+    const limite = temLimit
+      ? this.validarAliasPaginacao(restantes.limit as string, "limit")
+      : undefined
+    const deslocamento = temOffset
+      ? this.validarAliasPaginacao(restantes.offset as string, "offset")
+      : undefined
+    if (temLimit) delete restantes.limit
+    if (temOffset) delete restantes.offset
+    return { filters: restantes, limit: limite, offset: deslocamento }
+  }
+
+  /** Valor explícito no params (número) valida; senão usa o extraído de filters. */
+  private aliasPaginacaoDe(
+    explicito: number | undefined,
+    extraido: number | undefined,
+    nome: "limit" | "offset",
+  ): number | undefined {
+    return explicito !== undefined ? this.validarAliasPaginacao(explicito, nome) : extraido
+  }
+
+  private validarAliasPaginacao(
+    valor: string | number,
+    nome: "limit" | "offset",
+  ): number {
+    const numero = Number(valor)
+    const valido =
+      Number.isInteger(numero) &&
+      (nome === "limit" ? numero >= 1 && numero <= 100 : numero >= 0)
+    if (!valido) {
+      throw new BadRequestException("Paginação inválida")
+    }
+    return numero
   }
 
   private valorParaColuna(coluna: Column, valor: string): unknown {
@@ -503,14 +587,25 @@ export class CrudService {
   ): Promise<PaginatedResult<Record<string, unknown>>> {
     const tabela = this.resolverTabela(projeto, resource)
 
-    const page = params.page ?? 1
-    const pageSize = params.pageSize ?? 20
+    // Aliases educativos limit/offset (idioma REST): só competem como paginação
+    // quando a tabela NÃO tem coluna homônima real — match de coluna vence (mesma
+    // política ordem→seq). Precedência: pageSize explícito > limit; page explícito >
+    // offset (page = floor(offset / pageSizeEfetivo) + 1).
+    const aliasPag = this.extrairAliasLimitOffset(tabela, params.filters)
+    const limiteAlias = this.aliasPaginacaoDe(params.limit, aliasPag.limit, "limit")
+    const deslocamentoAlias = this.aliasPaginacaoDe(params.offset, aliasPag.offset, "offset")
+    const pageSize = params.pageSize ?? limiteAlias ?? 20
+    const page =
+      params.page ??
+      (deslocamentoAlias !== undefined
+        ? Math.floor(deslocamentoAlias / pageSize) + 1
+        : 1)
     if (page < 1 || pageSize < 1 || pageSize > 100) {
       throw new BadRequestException("Paginação inválida")
     }
 
     // Valida filtros contra a tabela ANTES de abrir conexão.
-    const condicoes = Object.entries(params.filters).map(([nome, valor]) => {
+    const condicoes = Object.entries(aliasPag.filters).map(([nome, valor]) => {
       const coluna = this.colunaDaTabela(tabela, nome, { projeto, resource })
       return eq(coluna as never, this.valorParaColuna(coluna, valor) as never)
     })
