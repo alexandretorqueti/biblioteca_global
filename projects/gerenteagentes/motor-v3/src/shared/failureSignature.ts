@@ -175,7 +175,29 @@ export function classifyFailureSignature(input: FailureSignatureInput): FailureS
   return 'unknown'
 }
 
-/** Verdadeiro quando a falha é de orçamento/parede (continuação na MESMA sessão). */
+/**
+ * Falha de AMBIENTE do workspace de execução (bloqueio 5489 / subtarefa 2760,
+ * tarefa fix-nocode-worktree-env-5489): dependências ausentes no worktree
+ * (`Cannot find package`, `ERR_MODULE_NOT_FOUND`, npm não resolvido etc.) que
+ * fazem build/teste FALHAREM sem qualquer relação com o código entregue pelo
+ * DEV — mesma família do incidente 1902 (noCode pulava a preparação do
+ * ambiente; deps hoisted na raiz do monorepo).
+ *
+ * FONTE ÚNICA da regex ambiental, compartilhada por:
+ * - `SubtaskExecutionConsumer.isEnvironmentFailure` (baseline vermelho);
+ * - primitiva `run_build` (`src/primitives/git.ts`) — detecção antes de
+ *   terminalizar + preparo sob demanda via `context.prepareEnvironment`;
+ * - `WorkerLauncher` — resultado marcado como ambiental NÃO conta tentativa de
+ *   cadeia nem promove modelo.
+ */
+export const ENVIRONMENT_FAILURE_PATTERN =
+  /cannot find (?:package|module)|failed to resolve import|command not found|enoent|npm error/i
+
+/** Avalia a assinatura ambiental sobre texto livre (message+stdout+stderr). */
+export function hasEnvironmentFailureSignature(text: string | null | undefined): boolean {
+  return typeof text === 'string' && ENVIRONMENT_FAILURE_PATTERN.test(text)
+}
+
 export function isBudgetFailureSignature(signature: FailureSignature): boolean {
   return BUDGET_SIGNATURES.has(signature)
 }

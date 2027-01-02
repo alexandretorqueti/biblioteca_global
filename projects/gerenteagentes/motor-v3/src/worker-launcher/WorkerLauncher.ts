@@ -257,6 +257,15 @@ export interface WorkerResult {
    * (re-fila level-triggered) sem queimar tentativa e sem bloqueio.
    */
   laneBusySelfInflicted?: { error: string }
+  /**
+   * Bloqueio 5489 / subtarefa 2760 — o gate de build/teste falhou persistindo
+   * assinatura ambiental (`hasEnvironmentFailureSignature` sobre a evidência do
+   * `run_build`) MESMO após preparo sob demanda + UMA re-tentativa. NÃO é falha
+   * de capacidade do modelo nem erro do DEV: sem recordModelFailure/cooldown e
+   * sem promoção pela cadeia; tentativa estornada pelo consumidor, que roteia
+   * para bloqueio com recomendação específica (distinta da falha de código).
+   */
+  environmentGateFailure?: boolean
 }
 
 /**
@@ -1834,6 +1843,34 @@ export class WorkerLauncher {
           const buildPassed = buildResult.success
 
           if (!buildPassed) {
+            // Bloqueio 5489 / subtarefa 2760: falha de AMBIENTE persistente no
+            // gate (marcada pelo run_build após preparo sob demanda + UMA
+            // re-tentativa). Não é capacidade do modelo nem erro de código do
+            // DEV: estorna a tentativa (precedente transientCreateFailure),
+            // NÃO registra falha de modelo/cooldown, NÃO avança generation nem
+            // promove candidato — devolve a flag ao consumidor, que bloqueia
+            // com recomendação específica.
+            if ('data' in buildResult && buildResult.data?.environmentFailure === true) {
+              attempts--
+              lastError = buildResult.error ?? 'Falha de ambiente no worktree'
+              context.logger?.warn('[WorkerLauncher] Gate falhou por ambiente do worktree; encerrando sem queimar tentativa nem promover modelo', {
+                model: model ?? null,
+                attempts,
+                error: lastError.slice(0, 200),
+              })
+              return {
+                success: false,
+                attempts,
+                error: lastError,
+                hasChanges,
+                buildPassed: false,
+                environmentGateFailure: true,
+                ...(model ? { model } : {}),
+                ...(failures.length > 0 ? { failures } : {}),
+                ...(context.baselineRunId ? { baselineRunId: context.baselineRunId } : {}),
+                ...('runId' in buildResult && buildResult.runId ? { postDevRunId: buildResult.runId as number } : {}),
+              }
+            }
             context.logger?.warn('Build falhou', { error: buildResult.error })
             lastError = buildResult.error ?? 'Build ou testes falharam'
             correctiveContext = lastError
@@ -2101,6 +2138,21 @@ export class WorkerLauncher {
       ? await runDifferentialGate(context, 'post_dev')
       : await runBuild.handler(context, { buildCommand: context.buildCommand, testCommand: context.testCommand })
     if (!gate.success) {
+      // Bloqueio 5489 / subtarefa 2760 (irmão do laço principal): na sessão
+      // recuperada a falha ambiental persistente também NÃO vira falha de
+      // código/capacidade — flag ao consumidor para bloqueio com recomendação.
+      if ('data' in gate && gate.data?.environmentFailure === true) {
+        return {
+          success: false,
+          error: gate.error ?? 'Falha de ambiente no worktree após recuperação da sessão',
+          attempts: 1,
+          hasChanges,
+          buildPassed: false,
+          environmentGateFailure: true,
+          ...(context.model ? { model: context.model } : {}),
+          ...('runId' in gate && gate.runId ? { postDevRunId: gate.runId as number } : {}),
+        }
+      }
       return {
         success: false,
         error: gate.error ?? 'Build ou testes falharam após recuperação da sessão',

@@ -2346,7 +2346,13 @@ export class MySqlDevelopmentExecutionRepository {
     context: SubtaskExecutionContext,
     source: QueueMessage,
     reason: string,
+    // Bloqueio 5489 / subtarefa 2760: aditivo — callers históricos (preflight
+    // de baseline) mantêm exatamente os mesmos valores; o gate ambiental
+    // persiste reasonCode/phase próprios para distinguir a recomendação.
+    options?: { blockReason?: string; phase?: string },
   ): Promise<QueueMessage> {
+    const blockReason = options?.blockReason ?? 'baseline_preflight_failed'
+    const phase = options?.phase ?? 'baseline_preflight'
     const connection = await this.pool.getConnection()
     try {
       await connection.beginTransaction()
@@ -2357,7 +2363,7 @@ export class MySqlDevelopmentExecutionRepository {
         executionId: source.executionId,
         correlationId: source.correlationId ?? source.messageId,
         causationId: source.messageId,
-        payload: { subtaskId: context.subtaskId, seq: context.seq, reason, phase: 'baseline_preflight' },
+        payload: { subtaskId: context.subtaskId, seq: context.seq, reason, phase },
       })
       const [updated] = await connection.query<ResultSetHeader>(
         `UPDATE subtarefas SET status='blocked', resultado=?, updated_at=NOW()
@@ -2368,10 +2374,10 @@ export class MySqlDevelopmentExecutionRepository {
       await this.persistBlockerAndNotifyMonitor(connection, {
         databaseTaskId: context.databaseTaskId,
         subtaskId: context.subtaskId,
-        blockReason: 'baseline_preflight_failed',
+        blockReason,
         blockCommand: 'SUBTASK_EXECUTION_BLOCKED',
         blockExcerpt: JSON.stringify({
-          phase: 'baseline_preflight',
+          phase,
           executionId: source.executionId,
           subtaskId: context.subtaskId,
           error: reason.slice(0, 4_000),

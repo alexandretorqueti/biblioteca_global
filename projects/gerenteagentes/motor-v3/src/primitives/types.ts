@@ -98,6 +98,16 @@ export interface PrimitiveContext {
     signature: FailureSignatureLike
     reason: string
   }) => void
+  /**
+   * Bloqueio 5489 / subtarefa 2760 — preparo de ambiente SOB DEMANDA do gate:
+   * quando `run_build` falha com assinatura ambiental (`hasEnvironmentFailureSignature`
+   * em message+stdout+stderr), o dono da execução usa este hook para preparar as
+   * dependências do worktree e re-tentar UMA vez o comando que falhou. O consumer
+   * fecha sobre `environmentPreparer.prepare(worktreePath)` respeitando
+   * `allowBaseWorkspace`; sem o campo (contextos legados, lanes monitor/
+   * pós-deploy) o comportamento é exatamente o atual — nenhuma detecção nova.
+   */
+  prepareEnvironment?: () => Promise<void>
   agentId: string
   /**
    * R2 (subtarefa 2515 — hardening verificacao-pos-deploy): provider EFETIVO

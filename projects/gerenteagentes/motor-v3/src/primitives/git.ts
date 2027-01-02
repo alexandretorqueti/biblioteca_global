@@ -9,6 +9,7 @@ import { readFile, rename as fsRename, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { promisify } from 'util'
 import { assertSafeNpmDirectory } from '../shared/worktreeGuard.js'
+import { hasEnvironmentFailureSignature } from '../shared/failureSignature.js'
 import { mergeJournals, parseJournal } from '../deploy/MigrationJournalMerge.js'
 
 const execAsync = promisify(exec)
@@ -226,7 +227,38 @@ export const verifyGit: PrimitiveDefinition = {
 }
 
 /**
+ * Executa um comando no worktree e devolve `{ ok: true }` ou o erro do exec
+ * (com stdout/stderr anexados quando existirem). Extraído de `runBuild` para
+ * que a tentativa 2 (após preparo sob demanda) reutilize exatamente o mesmo
+ * caminho de execução.
+ */
+async function executeGateCommand(
+  command: string,
+  options: { cwd: string; timeout?: number },
+): Promise<{ ok: true; result: any } | { ok: false; error: any }> {
+  try {
+    const result = await execAsync(command, options)
+    return { ok: true, result }
+  } catch (rawError) {
+    const error = rawError as NodeJS.ErrnoException & { stdout?: string | null; stderr?: string | null }
+    // O execAsync só anexe stdout/stderr quando a saída foi capturada antes da
+    // falha; manter como optional preserva o contrato dos dados do PrimitiveResult.
+    return { ok: false, error }
+  }
+}
+
+/**
  * run_build - Roda build + testes
+ *
+ * Bloqueio 5489 / subtarefa 2760 — detecção de falha ambiental e preparo sob
+ * demanda: quando build/teste falham COM assinatura ambiental (`Cannot find
+ * package`, `ERR_MODULE_NOT_FOUND`…) e `context.prepareEnvironment` existe,
+ * prepara as dependências do worktree e re-tenta UMA vez o comando que falhou.
+ * Persistindo a falha, retorna `success:false` com marcador estruturado
+ * (`data.environmentFailure`) e mensagem com recomendação específica — quem
+ * consome (WorkerLauncher/consumidor) roteia para bloqueio sem queimar tentativa
+ * da cadeia nem promover modelo. Sem `prepareEnvironment` (contextos legados),
+ * o comportamento é exatamente o atual.
  */
 export const runBuild: PrimitiveDefinition = {
   code: 'run_build',
@@ -247,18 +279,29 @@ export const runBuild: PrimitiveDefinition = {
       // guard falha ANTES de qualquer spawn, com mensagem WORKTREE_VIOLATION.
       await assertSafeNpmDirectory(worktreePath, { command: buildCommand, extraBasePaths: [context.repoPath], allowBaseWorkspace: context.allowBaseWorkspace })
 
-      // Build
-      const { stdout: buildOut, stderr: buildErr } = await execAsync(buildCommand, {
-        cwd: worktreePath,
-        timeout: 300000,
-      })
+      // Build — com preparo sob demanda + UMA re-tentativa quando a falha tem
+      // assinatura ambiental e `context.prepareEnvironment` existe (bloqueio 5489).
+      // `retryAllowed` vira false logo após a primeira re-tentativa bem-sucedida:
+      // cada comando roda NO MÁXIMO duas vezes.
+      let retryAllowed = Boolean(context.prepareEnvironment)
+      let buildRun = await executeGateCommand(buildCommand, { cwd: worktreePath, timeout: 300_000 })
+      while (!buildRun.ok && retryAllowed && (await tryPrepareAndRetryOnce(context, worktreePath, buildRun.error))) {
+        retryAllowed = false
+        buildRun = await executeGateCommand(buildCommand, { cwd: worktreePath, timeout: 300_000 })
+      }
+      if (!buildRun.ok) return environmentAwareFailure(context, buildRun.error, 'build')
+      const { stdout: buildOut, stderr: buildErr } = buildRun.result
 
-      // Testes
+      // Testes — mesma política de preparo sob demanda do build.
       context.logger?.info('Rodando testes', { worktreePath, testCommand })
-      const { stdout: testOut, stderr: testErr } = await execAsync(testCommand, {
-        cwd: worktreePath,
-        timeout: 300000,
-      })
+      let testRetryAllowed = Boolean(context.prepareEnvironment)
+      let testRun = await executeGateCommand(testCommand, { cwd: worktreePath, timeout: 300_000 })
+      while (!testRun.ok && testRetryAllowed && (await tryPrepareAndRetryOnce(context, worktreePath, testRun.error))) {
+        testRetryAllowed = false
+        testRun = await executeGateCommand(testCommand, { cwd: worktreePath, timeout: 300_000 })
+      }
+      if (!testRun.ok) return environmentAwareFailure(context, testRun.error, 'test')
+      const { stdout: testOut, stderr: testErr } = testRun.result
 
       context.logger?.info('Build e testes passaram', { worktreePath })
 
@@ -274,6 +317,65 @@ export const runBuild: PrimitiveDefinition = {
       }
     }
   },
+}
+
+/**
+ * Tenta salvar uma falha com assinatura ambiental chamando
+ * `context.prepareEnvironment` e re-tentando UMA vez o comando que falhou.
+ *
+ * Retorna `true` quando a re-tentativa deve ser executada (o loop do caller
+ * recomeça); `false` mantém o fluxo histórico:
+ * - sem assinatura ambiental na evidência (message+stdout+stderr);
+ * - sem `prepareEnvironment` no contexto (legado/lanes monitor/pós-deploy);
+ * - preparo próprio falhando → cai no retorno de falha normal com recomendação;
+ * - segunda tentativa já executada E ainda falhando → sai por break explícito
+ *   no loop do caller (nunca mais de UMA re-tentativa).
+ */
+async function tryPrepareAndRetryOnce(
+  context: PrimitiveContext,
+  worktreePath: string,
+  error: unknown,
+): Promise<boolean> {
+  if (!context.prepareEnvironment) return false
+  const evidence = [error instanceof Error ? error.message : String(error ?? ''), ...(error as any)?.stdout, ...(error as any)?.stderr].filter(Boolean).join('\n')
+  if (!hasEnvironmentFailureSignature(evidence)) return false
+  context.logger?.warn('run_build: falha com assinatura ambiental — preparando ambiente sob demanda e re-tentando UMA vez', { worktreePath })
+  try {
+    await context.prepareEnvironment()
+  } catch (prepareError) {
+    // O preparo não resolveu a causa raiz: retorna ao caller para classificar a
+    // falha original como ambiental (com nota do erro do preparador na evidência).
+    ;(error as any).__environmentPrepFailed = prepareError instanceof Error ? prepareError.message : String(prepareError)
+    return false
+  }
+  return true
+}
+
+/**
+ * Constrói o resultado de falha de build/teste. Quando `context.prepareEnvironment`
+ * existe E a evidência (message+stdout+stderr) casa com a assinatura ambiental,
+ * marca `data.environmentFailure=true` e recomenda ação específica no lugar da
+ * mensagem genérica "Build/testes falharam".
+ */
+function environmentAwareFailure(
+  context: PrimitiveContext,
+  error: unknown,
+  stage: 'build' | 'test',
+): PrimitiveResult {
+  const evidence = [error instanceof Error ? error.message : String(error ?? ''), ...(error as any)?.stdout, ...(error as any)?.stderr].filter(Boolean).join('\n')
+  // Critério 5 (bloqueio 5489): SEM `prepareEnvironment` (contextos legados/
+  // urgente/monitor) o comportamento é exatamente o histórico — a marcação
+  // ambiental só existe no caminho que tem preparo sob demanda.
+  if (!context.prepareEnvironment || !hasEnvironmentFailureSignature(evidence)) {
+    return { success: false, error: `Build/testes falharam (${stage}): ${String((error as any)?.message ?? error)}`, data: { stdout: (error as any)?.stdout, stderr: (error as any)?.stderr } }
+  }
+  const prepNote = (error as any).__environmentPrepFailed ? ` Preparo sob demanda também falhou: ${(error as any).__environmentPrepFailed}` : ''
+  return {
+    success: false,
+    message: `Falha de ambiente no worktree (${stage})${prepNote}. Recomendação: verificar instalação das dependências do monorepo antes do gate.`,
+    error: `Build/testes falharam (${stage}): ${String((error as any)?.message ?? error)}${prepNote}`,
+    data: { environmentFailure: true, stage, preparedOnDemand: Boolean(context.prepareEnvironment), stdout: (error as any)?.stdout, stderr: (error as any)?.stderr },
+  }
 }
 
 /**
