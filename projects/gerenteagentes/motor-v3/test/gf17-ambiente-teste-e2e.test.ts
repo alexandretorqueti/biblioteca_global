@@ -198,6 +198,7 @@ class FakePool {
 // ---------------------------------------------------------------------------
 
 let tmpRoot = ''
+let remoteStateDirAnterior: string | undefined
 let repoRoot = ''
 let stubBin = ''
 let stateDir = ''
@@ -219,6 +220,12 @@ async function git(args: string[], cwd: string): Promise<void> {
 
 beforeAll(async () => {
   tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'gf17-e2e-7-'))
+  // Isolamento do estado remoto (status/pid/log do wrapper): os caminhos são
+  // fixos por slug em /tmp; sem isto, gates paralelos rodando este mesmo e2e
+  // colidem (rm -f de um start apaga o status do outro; success alheio
+  // confirma 'ativo' cedo demais). Incidente gate 4415 / tarefa 1547.
+  remoteStateDirAnterior = process.env.MOTOR_AMBIENTE_REMOTE_STATE_DIR
+  process.env.MOTOR_AMBIENTE_REMOTE_STATE_DIR = tmpRoot
   repoRoot = path.join(tmpRoot, 'repo')
   stubBin = path.join(tmpRoot, 'bin')
   stateDir = path.join(tmpRoot, 'state')
@@ -310,6 +317,8 @@ beforeAll(async () => {
 }, 120_000)
 
 afterAll(async () => {
+  if (remoteStateDirAnterior === undefined) delete process.env.MOTOR_AMBIENTE_REMOTE_STATE_DIR
+  else process.env.MOTOR_AMBIENTE_REMOTE_STATE_DIR = remoteStateDirAnterior
   if (tmpRoot) await fs.rm(tmpRoot, { recursive: true, force: true })
 })
 
