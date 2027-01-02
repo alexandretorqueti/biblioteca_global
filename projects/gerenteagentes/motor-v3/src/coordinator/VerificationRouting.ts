@@ -14,7 +14,11 @@ import { createQueueMessage, insertOutboxMessage } from '../queue/index.js'
  *    mensagem legível (markdown) — não mais JSON bruto enterrado — com
  *    INSERT idempotente por marcador (padrão `blockerChatAlert.ts`);
  * 2. cria a tarefa no projeto de destino na MESMA transação, em estado
- *    PAUSADO (`paused_at=NOW()`, padrão `PostDeployVerifier`), com descrição
+ *    PAUSADO (`paused_at=NOW()` — decisão de produto para roteamento
+ *    cross-project; as corretivas do PostDeployVerifier nasceram pausadas com
+ *    o mesmo padrão até 2027-01-01, quando passaram a nascer despausadas com
+ *    `auto_start=1` — padrão anti-incidente-1247 do DeployRepository/deployfix-),
+ *    com descrição
  *    contendo diagnóstico + evidências copiados da origem, vínculo de origem
  *    registrado em `tarefa_eventos` nas DUAS tarefas e `external_id`
  *    determinístico para idempotência (redelivery não duplica);

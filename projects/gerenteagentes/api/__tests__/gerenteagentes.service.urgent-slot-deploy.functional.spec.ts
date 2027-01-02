@@ -141,7 +141,7 @@ const DDL = [
      status VARCHAR(40) NULL,
      payload JSON NOT NULL,
      per_task_seq BIGINT UNSIGNED NOT NULL,
-     delivery_status ENUM('pending','published','failed') NOT NULL DEFAULT 'pending',
+     delivery_status ENUM('pending','published','failed','dead','superseded') NOT NULL DEFAULT 'pending',
      attempts INT NOT NULL DEFAULT 0,
      last_error TEXT,
      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,

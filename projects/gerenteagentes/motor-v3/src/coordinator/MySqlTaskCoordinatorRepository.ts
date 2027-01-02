@@ -1,5 +1,5 @@
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise'
-import type { AnalysisClaimResult, AnalysisExecutionLeaseRepository, TaskCoordinatorRepository, TaskLifecycleStatus, TaskSnapshot, TaskDependencySnapshot, CapacityWaitProjection } from './TaskCoordinator.js'
+import type { AnalysisClaimResult, AnalysisExecutionLeaseRepository, PendingPlanDraftSnapshot, TaskCoordinatorRepository, TaskLifecycleStatus, TaskSnapshot, TaskDependencySnapshot, CapacityWaitProjection } from './TaskCoordinator.js'
 import type { AnalysisOutcome, PlannedSubtask, CompletionKind } from '../analysis/AnalystReply.js'
 import {
   insertClarificationCheckpoint,
@@ -1236,6 +1236,63 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
   }
 
   /**
+   * postdeploy-bf66d649 (plano-review-3/2651, subtarefa 2) — leitura do plano
+   * persistido do DRAFT ÓRFÃO de UMA execução para o replay da retomada:
+   * `veredito/materializado_em/consumido_em` NULL e `plano_do_analista`
+   * íntegro. Retorna `null` em toda situação sem rascunho utilizável (ausente,
+   * já consumido ou JSON ilegível/vazio) — o TaskCoordinator cai então na
+   * análise completa do zero com evento durável de fallback.
+   */
+  async getPendingPlanDraft(taskId: string, executionId: string): Promise<PendingPlanDraftSnapshot | null> {
+    const [rows] = await this.pool.query<Array<RowDataPacket & { plano_do_analista: unknown }>>(
+      `SELECT r.plano_do_analista
+         FROM task_plan_reviews r
+         INNER JOIN tarefas t ON t.id = r.tarefa_id
+        WHERE (t.external_id = ? OR CAST(t.id AS CHAR) = ?)
+          AND r.analysis_execution_id = ?
+          AND r.veredito IS NULL
+          AND r.materializado_em IS NULL
+          AND r.consumido_em IS NULL
+        LIMIT 1`,
+      [taskId, taskId, executionId],
+    )
+    const row = rows[0]
+    if (!row) return null
+    // parseJsonColumn tolera string JSON e objeto nativo; null ⇒ ilegível/sem objeto.
+    const plan = parseJsonColumn(row.plano_do_analista)
+    if (plan == null || normalizePlanSubtasks(plan).length === 0) return null
+    return { plan }
+  }
+
+  /**
+   * Contexto da funcionalidade vinculada à tarefa (`funcionalidades`) para o
+   * marcador `{contexto_funcionalidade}` da revisão de plano.
+   */
+  async getTaskFeatureContext(taskId: string): Promise<string | null> {
+    const [rows] = await this.pool.query<Array<RowDataPacket & {
+      slug: string | null
+      nome: string | null
+      descricao: string | null
+    }>>(
+      `SELECT f.slug, f.nome, f.descricao
+         FROM tarefas t
+         INNER JOIN funcionalidades f ON f.id = t.funcionalidade_id
+        WHERE t.external_id = ? OR CAST(t.id AS CHAR) = ?
+        LIMIT 1`,
+      [taskId, taskId],
+    )
+    const row = rows[0]
+    if (!row) return null
+    const parts: string[] = []
+    if (row.nome && row.nome.trim()) parts.push(row.nome.trim())
+    if (row.slug && row.slug.trim()) parts.push(`(${row.slug.trim()})`)
+    const header = parts.join(' ').trim()
+    const desc = row.descricao && row.descricao.trim() ? row.descricao.trim() : ''
+    if (header && desc) return `${header}: ${desc}`
+    return header || desc || null
+  }
+
+  /**
    * task-p2-1400/2487 — MATERIALIZAÇÃO CONDICIONADA AO PARECER (entregável 4).
    *
    * Contrato: o plano drafted pela análise (task_plan_reviews, subtarefa 2485)
@@ -1495,26 +1552,27 @@ export class MySqlTaskCoordinatorRepository implements TaskCoordinatorRepository
           id: Number(chatInsert.insertId), role: 'assistant', texto: chatTexto,
         })
       }
+      const planReviewPayload = {
+        draftId, executionId, veredito,
+        subtarefasAntes: auditRow.subtarefasAntes, subtarefasDepois: auditRow.subtarefasDepois,
+        modelo: auditRow.modelo, provider: auditRow.provider, sessaoId: auditRow.sessaoId,
+        promptExecucaoId: auditRow.promptExecucaoId, duracaoMs: auditRow.duracaoMs,
+        skipAssinatura: auditRow.skipAssinatura, changeTypes: auditRow.diff?.changeTypes ?? null,
+        justificativas: auditRow.justificativas, motivoRejeicao: auditRow.motivoRejeicao,
+      }
       const [fatoPlanReview] = await connection.query<ResultSetHeader>(
         `INSERT INTO tarefa_eventos (tarefa_id, tarefa_external_id, evento, ator, origem, payload, created_at)
          VALUES (?, ?, ?, 'motor', 'motor', ?, NOW())`,
         [databaseTaskId, taskId,
           veredito === 'skip' || veredito === 'rejeitado' ? 'plan_review_skipped' : 'plan_review_applied',
-          JSON.stringify({
-            draftId, executionId, veredito,
-            subtarefasAntes: auditRow.subtarefasAntes, subtarefasDepois: auditRow.subtarefasDepois,
-            modelo: auditRow.modelo, provider: auditRow.provider, sessaoId: auditRow.sessaoId,
-            promptExecucaoId: auditRow.promptExecucaoId, duracaoMs: auditRow.duracaoMs,
-            skipAssinatura: auditRow.skipAssinatura, changeTypes: auditRow.diff?.changeTypes ?? null,
-            justificativas: auditRow.justificativas, motivoRejeicao: auditRow.motivoRejeicao,
-          })],
+          JSON.stringify(planReviewPayload)],
       )
       pendingHistoryProjections.push({
         insertId: Number(fatoPlanReview.insertId), taskId: databaseTaskId,
         tarefaExternalId: taskId,
         evento: veredito === 'skip' || veredito === 'rejeitado' ? 'plan_review_skipped' : 'plan_review_applied',
         ator: 'motor', origem: 'motor',
-        payload: { draftId, executionId, veredito },
+        payload: planReviewPayload,
       })
 
       await connection.commit()

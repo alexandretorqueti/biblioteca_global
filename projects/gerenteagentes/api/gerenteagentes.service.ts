@@ -1,4 +1,26 @@
 import { Injectable, Inject, Logger, NotFoundException, BadRequestException, ConflictException, UnprocessableEntityException, ServiceUnavailableException, Optional } from '@nestjs/common';
+import type { DerivedTaskStatus } from '../motor-v3/src/status/DerivedTaskStatus';
+
+// Espelho fiel de motor-v3/src/status/DerivedTaskStatus.ts (a API roda CJS e
+// não importa motor-v3 ESM em runtime). Paridade travada por teste.
+export const DERIVED_TASK_STATUS_VALUES: readonly DerivedTaskStatus[] = [
+  'draft',
+  'planned',
+  'analyzing',
+  'awaiting_clarification',
+  'awaiting_interaction',
+  'ready',
+  'running',
+  'paused',
+  'completed',
+  'closed',
+  'deployed',
+  'blocked',
+  'motor_fix',
+  'failed',
+  'cancelled',
+];
+const DERIVED_TASK_STATUS_SET = new Set<string>(DERIVED_TASK_STATUS_VALUES);
 import { ConfigService } from '@nestjs/config';
 import { eq, desc, and, asc, lt, or, isNull, isNotNull, ne, like, inArray, notInArray, sql, type SQL } from 'drizzle-orm';
 import { request as httpRequest, type RequestOptions } from 'node:http';
@@ -298,7 +320,7 @@ export interface EstadoProjetoSetup {
 export class GerenteAgentesService {
   private validarListaDependencias(ids: number[]): void {
     if (ids.some((id) => !Number.isSafeInteger(id) || id <= 0) || new Set(ids).size !== ids.length) {
-      throw new BadRequestException('dependsOnTaskIds deve conter IDs positivos, inteiros e sem repetição');
+      this.exigirEntradaValida('dependsOnTaskIds deve conter IDs positivos, inteiros e sem repetição');
     }
   }
   private readonly logger = new Logger(GerenteAgentesService.name);
@@ -1109,10 +1131,18 @@ export class GerenteAgentesService {
     const slug = String(projetoAtual.slug ?? '');
     const externalIdSetup = `${SETUP_TASK_PREFIX}${slug}`;
 
-    // (2) Tarefa canônica de setup (audita só existe quando id>0).
+    // (2) Tarefa canônica de setup (audita só existe quando id>0). Busca
+    // SOMENTE por `tarefas.external_id` (coluna única), alinhada com o
+    // reconciliador canônico motor-v3/src/setup/SetupCompletionConsumer.ts
+    // (`WHERE t.external_id = ? LIMIT 1`). NÃO filtrar por projetoId:
+    // as tarefas `setup-<slug>` são gravadas no executor `projeto_id=1`
+    // (biblioteca-global — ver docs/SETUP-STANDALONE-FORA-BIBLIOTECA.md §5 e
+    // a migração 0099 do contexto da task-p2-1429), nunca no projeto alvo;
+    // com o filtro por projetoId a rota não encontrava a tarefa para nenhum
+    // dos projetos reais em produção (postdeploy task-p2-1429).
     const tarefaSetupRows = await db.select({ id: tarefas.id })
       .from(tarefas)
-      .where(and(eq(tarefas.projetoId, Number(projetoId)), eq(tarefas.externalId, externalIdSetup)))
+      .where(eq(tarefas.externalId, externalIdSetup))
       .limit(1);
     const tarefaSetupDbId = Number(tarefaSetupRows[0]?.id ?? 0);
 
@@ -1199,6 +1229,16 @@ export class GerenteAgentesService {
         // Liberação das retidas — critério exato de releaseProjectTasksAfterSetup:
         // auto_start=1, external_id não-nulo e ≠ setup-<slug>, bloqueio ABERTO
         // 'setup_not_verified:%'. Nunca resolve bloqueios de outros motivos.
+        // AUDITORIA (postdeploy task-p2-1429): o filtro `tarefas.projeto_id = :
+        // projetoAlvo` AQUI É CORRETO e NÃO é a mesma classe do bug da busca
+        // canônica acima. As retidas são as TAREFAS DE TRABALHO DO PRÓPRIO
+        // PROJETO ALVO (que vivem no banco `projeto_<id>` do alvo), gravadas com
+        // projeto_id = id do projeto alvo; quem vive em outro executor é só a
+        // tarefa `setup-<slug>`. Espelho textual: motor-v3/src/coordinator/
+        // MySqlTaskCoordinatorRepository.ts `releaseProjectTasksAfterSetup`
+        // (`WHERE t.projeto_id = ? AND ... block_reason LIKE 'setup_not_'
+        // 'verified:%'`). Mudar este filtro sem evidência contrária quebraria a
+        // liberação para todo projeto monorepo/legado.
         const retidasRows = await tx.select({ id: tarefas.id, externalId: tarefas.externalId })
           .from(tarefas)
           .where(and(
@@ -2460,12 +2500,12 @@ export class GerenteAgentesService {
     const db = await this.factory.obter({ id: input.databaseProjectId ?? projeto.id });
     const managedProjectId = Number(input.managedProjectId);
     if (!Number.isSafeInteger(managedProjectId) || managedProjectId <= 0) {
-      throw new BadRequestException(
+      this.exigirEntradaValida(
         'managedProjectId inválido: informe o id de projetos_captados',
       );
     }
     const titulo = input.titulo?.trim() ?? '';
-    if (!titulo) throw new BadRequestException('Título da tarefa é obrigatório');
+    if (!titulo) this.exigirEntradaValida('Título da tarefa é obrigatório');
 
     // Trava de urgência única (task-p16; vaga retida até o deploy na
     // task-p2-1278/2158): urgente demais é só mais um jeito de furar fila. A
@@ -2481,7 +2521,7 @@ export class GerenteAgentesService {
       // `tipo='desenvolvimento'` (getEligibleTask). Recusar na entrada é mais
       // honesto do que entregar uma urgente que verified e nunca deploya.
       if (input.tipo !== undefined && input.tipo !== null && input.tipo !== 'desenvolvimento') {
-        throw new BadRequestException(
+        this.exigirEntradaValida(
           'Tarefa urgente exige tipo "desenvolvimento" — o deploy de urgência só é elegível para tarefas de desenvolvimento.',
         );
       }
@@ -2495,10 +2535,10 @@ export class GerenteAgentesService {
     const externalIdInformado =
       input.externalId != null ? String(input.externalId).trim() : '';
     if (input.externalId != null && !externalIdInformado) {
-      throw new BadRequestException('external_id informado está vazio');
+      this.exigirEntradaValida('external_id informado está vazio');
     }
     if (externalIdInformado.length > 64) {
-      throw new BadRequestException('external_id deve ter no máximo 64 caracteres');
+      this.exigirEntradaValida('external_id deve ter no máximo 64 caracteres');
     }
     if (externalIdInformado) {
       const existente = await this.localizarTarefaPorExternalId(db, externalIdInformado);
@@ -2516,23 +2556,23 @@ export class GerenteAgentesService {
       .where(eq(projetosCaptados.id, managedProjectId))
       .limit(1);
     if (!managedProject) {
-      throw new BadRequestException(
+      this.exigirEntradaValida(
         `managedProjectId=${managedProjectId} não encontrado em projetos_captados`,
       );
     }
     if (!managedProject.ativo) {
-      throw new BadRequestException(
+      this.exigirEntradaValida(
         `Projeto gerenciado "${managedProject.slug}" está inativo`,
       );
     }
     if (!managedProject.agenteId) {
-      throw new BadRequestException(
+      this.exigirEntradaValida(
         `Projeto gerenciado "${managedProject.slug}" não tem agente vinculado`,
       );
     }
 
     if (input.status != null && input.status !== 'planned' && input.status !== 'draft') {
-      throw new BadRequestException('Status inicial deve ser planned ou draft');
+      this.exigirEntradaValida('Status inicial deve ser planned ou draft');
     }
 
     // Funcionalidade opcional: quando informada, valida a existência (espelhando
@@ -2542,7 +2582,7 @@ export class GerenteAgentesService {
     if (input.funcionalidadeId != null) {
       const funcionalidadeId = Number(input.funcionalidadeId);
       if (!Number.isSafeInteger(funcionalidadeId) || funcionalidadeId <= 0) {
-        throw new BadRequestException('funcionalidadeId inválido');
+        this.exigirEntradaValida('funcionalidadeId inválido');
       }
       const [funcionalidade] = await db
         .select()
@@ -2551,7 +2591,7 @@ export class GerenteAgentesService {
         .limit(1);
       if (!funcionalidade) throw new NotFoundException('Funcionalidade não encontrada');
       if (funcionalidade.projectSlug !== managedProject.slug) {
-        throw new BadRequestException(
+        this.exigirEntradaValida(
           `Funcionalidade pertence ao projeto "${funcionalidade.projectSlug}", não a "${managedProject.slug}"`,
         );
       }
@@ -2565,7 +2605,7 @@ export class GerenteAgentesService {
       .from(tarefas)
       .where(inArray(tarefas.id, dependencyIds));
     if (dependencies.length !== dependencyIds.length || dependencies.some((d) => Number(d.projetoId) !== managedProjectId)) {
-      throw new BadRequestException('Todas as tarefas de dependência devem existir no mesmo projeto gerenciado');
+      this.exigirEntradaValida('Todas as tarefas de dependência devem existir no mesmo projeto gerenciado');
     }
 
     let realtimeEventId: string | undefined;
@@ -2865,6 +2905,13 @@ export class GerenteAgentesService {
     projeto: ProjetoResumo,
     filtros?: { projetoId?: number; status?: string },
   ): Promise<Array<Record<string, unknown>>> {
+    const statusFiltro = typeof filtros?.status === 'string' ? filtros.status.trim() : undefined;
+    if (statusFiltro && !DERIVED_TASK_STATUS_SET.has(statusFiltro)) {
+      throw new BadRequestException(
+        `Status inválido: ${statusFiltro}. Valores aceitos: ${DERIVED_TASK_STATUS_VALUES.join(', ')}`,
+      );
+    }
+
     const db = await this.dbDoMotor();
     
     // Busca todas as tarefas (com filtros opcionais)
@@ -2933,7 +2980,7 @@ export class GerenteAgentesService {
     // Para cada tarefa, busca o status calculado pelo motor
     const tarefasComStatus = await Promise.all(
       tarefasLista.map(async (tarefa) => {
-        const motorId = tarefa.externalId || `task-${tarefa.id}`;
+        const motorId = tarefa.externalId || String(tarefa.id);
         try {
           // Chama o endpoint do motor que retorna status calculado
           const resp = await this.motorRequest(
@@ -2943,7 +2990,7 @@ export class GerenteAgentesService {
             this.motorHttpUrl,
           );
           if (resp.ok) {
-            const motorTask = JSON.parse(resp.body) as { status?: string; subtasks?: unknown[]; recoveryEligibility?: unknown; capacityWait?: unknown };
+            const motorTask = JSON.parse(resp.body) as { status?: string; subtasks?: unknown[]; recoveryEligibility?: unknown; capacityWait?: unknown; runningHonesty?: unknown };
             return {
               ...anexarDependencias(tarefa),
               // Os campos normalizados vêm DEPOIS do spread da linha crua para
@@ -2955,15 +3002,23 @@ export class GerenteAgentesService {
               contextMetrics: contextoMetricsPara(Number(tarefa.id)),
               ...(motorTask.recoveryEligibility !== undefined ? { recoveryEligibility: motorTask.recoveryEligibility } : {}),
               ...(motorTask.capacityWait !== undefined ? { capacityWait: motorTask.capacityWait } : {}),
+              // task-p2-1422 (subtarefa 2): honestidade da fila aditiva — quem deriva
+              // `status` continua sendo o resolver do motor; aqui só se repassa a pior
+              // classificação tri-estado das subtarefas running (ou null quando ausente).
+              runningHonesty: motorTask.runningHonesty ?? null,
             };
           }
         } catch {
           // Se falhar, usa status padrão (fallback)
         }
-        return { ...anexarDependencias(tarefa), ...this.camposTarefaVisiveis(tarefa), ...origemPara(tarefa), status: 'planned', subtaskCount: 0, contextMetrics: contextoMetricsPara(Number(tarefa.id)), recoveryEligibility: null, capacityWait: null };
+        return { ...anexarDependencias(tarefa), ...this.camposTarefaVisiveis(tarefa), ...origemPara(tarefa), status: 'planned', subtaskCount: 0, contextMetrics: contextoMetricsPara(Number(tarefa.id)), recoveryEligibility: null, capacityWait: null, runningHonesty: null };
       }),
     );
     
+    if (statusFiltro) {
+      return tarefasComStatus.filter((tarefa) => tarefa.status === statusFiltro);
+    }
+
     return tarefasComStatus;
   }
 
@@ -3172,7 +3227,9 @@ export class GerenteAgentesService {
     // ── Ponte com o motor de execução ────────────────────────────────────────
     // Play é uma ação única: para tarefa pausada, primeiro remove a pausa e
     // deixa o Motor retomar o ciclo; para as demais, enfileira normalmente.
-    const motorId = tarefa.externalId || `task-biblioteca-${tarefa.id}`;
+    // Tarefa 1389 (irmão 3): id canônico numérico em vez do prefixo sintético `task-biblioteca-`.
+    // O consumidor casa external_id ou CAST(id AS CHAR); o parâmetro cru nunca casaria com NULL de external_id.
+    const motorId = tarefa.externalId || String(tarefa.id);
     const estavaPausada = Boolean(tarefa.pausedAt);
     const startPath = tarefa.pausedAt || this.motorVersao === 'v3'
       ? `/api/motor/task/${encodeURIComponent(motorId)}/resume`
@@ -4014,10 +4071,23 @@ export class GerenteAgentesService {
 
     if (!verificacao.emProducao) {
       const faltantes = Array.isArray(verificacao.faltantes)
-        ? (verificacao.faltantes as Array<{ arquivo?: string; commit?: string; motivo?: string }>)
-            .filter(f => f && typeof f === 'object' && typeof f.motivo === 'string')
-            .slice(0, 12)
-            .map(f => `${f.arquivo || f.commit || '-'}: ${String(f.motivo ?? '').trim()}`.replace(/\s+$/, ''))
+        ? (() => {
+            // task-1447 subtarefa 1: deduplicar por arquivo|commit|motivo (primeira
+            // ocorrência) ANTES do slice — o motor já deduplica desde cacca72d, mas a
+            // API consome qualquer versão e a mensagem ficava repetida (incidente
+            // confirm-deploy 4× "package.json: conteúdo diverge do ref de produção").
+            const vistos = new Set<string>();
+            return (verificacao.faltantes as Array<{ arquivo?: string; commit?: string; motivo?: string }>)
+              .filter(f => f && typeof f === 'object' && typeof f.motivo === 'string')
+              .filter(f => {
+                const chave = `${f.arquivo ?? ''}|${f.commit ?? ''}|${f.motivo ?? ''}`;
+                if (vistos.has(chave)) return false;
+                vistos.add(chave);
+                return true;
+              })
+              .slice(0, 12)
+              .map(f => `${f.arquivo || f.commit || '-'}: ${String(f.motivo ?? '').trim()}`.replace(/\s+$/, ''));
+          })()
         : [];
       const resumoFaltantes = faltantes.length > 0 ? ` — faltantes: ${faltantes.join('; ')}` : '';
       throw new BadRequestException(`Tarefa ainda não deployada${resumoFaltantes}`);
@@ -4275,12 +4345,15 @@ export class GerenteAgentesService {
     // (POST com payload ausente). A validação precede qualquer dereferência
     // de `texto.replace` para que a falha seja HTTP 400, nunca TypeError/500.
     if (typeof texto !== 'string' || !texto.trim()) {
-      throw new BadRequestException('A mensagem deve conter entre 1 e 8.000 caracteres');
+      throw new BadRequestException('A mensagem não pode ser vazia');
     }
     const db = await this.dbDoMotor();
     const normalizedText = texto.replace(/\r\n/g, '\n').trim();
-    if (!normalizedText || normalizedText.length > 8000) {
-      throw new BadRequestException('A mensagem deve conter entre 1 e 8.000 caracteres');
+    if (!normalizedText) {
+      throw new BadRequestException('A mensagem não pode ser vazia');
+    }
+    if (Array.from(normalizedText).length > 8000) {
+      throw new BadRequestException('A mensagem deve conter no máximo 8.000 caracteres');
     }
     if (modo !== 'normal' && modo !== 'solicitar_pausa') {
       throw new BadRequestException('Modo de chat inválido');
@@ -4322,7 +4395,7 @@ export class GerenteAgentesService {
       await tx.update(taskRuntimeFacts)
         .set({ clarificationPendingAt: null, updatedAt: new Date() })
         .where(eq(taskRuntimeFacts.tarefaId, tarefaId));
-      const motorId = tarefa.externalId || `task-${tarefa.id}`;
+      const motorId = tarefa.externalId || String(tarefa.id);
       if (ultima?.role === 'analyst') {
         const messageId = randomUUID();
         await tx.insert(motorOutbox).values({
@@ -4546,7 +4619,7 @@ export class GerenteAgentesService {
     const db = await this.dbDoMotor();
     const [tarefa] = await db.select().from(tarefas).where(eq(tarefas.id, tarefaId)).limit(1);
     if (!tarefa) throw new NotFoundException('Tarefa não encontrada');
-    const motorId = tarefa.externalId || `task-${tarefa.id}`;
+    const motorId = tarefa.externalId || String(tarefa.id);
     const messageId = randomUUID();
     await db.insert(motorOutbox).values({
       messageId,
@@ -6237,6 +6310,28 @@ export class GerenteAgentesService {
       };
     }
 
+    // Projetos standalone vivem fora do caminho da ISA e não precisam de
+    // provisionamento no core (plataforma_projeto_id pode permanecer NULL).
+    const [motorConfigLayout] = await db
+      .select({ projectLayout: projetoMotorConfig.projectLayout })
+      .from(projetoMotorConfig)
+      .where(eq(projetoMotorConfig.projetoId, projetoCaptado.id))
+      .limit(1);
+
+    if (motorConfigLayout?.projectLayout === 'standalone') {
+      const missao = await this.dispararMissaoSetup(db, projetoCaptado, 0);
+      const geracao = await this.iniciarGeracaoProjeto(projeto, projetoCaptadoId);
+      return {
+        projetoId: projetoCaptado.id,
+        plataformaProjetoId: null,
+        ...(missao ? { missao } : {}),
+        geracao,
+        message: projetoCaptado.setupStatus === 'verified'
+          ? 'Projeto standalone já verificado'
+          : 'Desenvolvimento iniciado (standalone sem provisionamento na plataforma)',
+      };
+    }
+
     // Chamar ProvisionService para criar o projeto no core
     // (cliente dono + dono da plataforma como admin em todos os projetos)
     const ownerUserId = Number(this.configService.get<string>('PLATAFORMA_OWNER_USER_ID') ?? '1')
@@ -6286,7 +6381,7 @@ export class GerenteAgentesService {
     db: Awaited<ReturnType<GerenteAgentesService['dbDoProjeto']>>,
     projetoCaptado: typeof projetosCaptados.$inferSelect,
     plataformaProjetoId: number,
-  ): Promise<{ tarefaId: number; motorId: string; nova: boolean }> {
+  ): Promise<{ tarefaId: number; motorId: string; nova: boolean } | null> {
     const motorId = `setup-${projetoCaptado.slug}`;
     const registrarFalha = async (mensagem: string): Promise<never> => {
       await db.update(projetosCaptados).set({
@@ -6303,6 +6398,7 @@ export class GerenteAgentesService {
       const [verificada] = await db.select({ id: tarefas.id }).from(tarefas)
         .where(eq(tarefas.externalId, motorId)).limit(1);
       if (verificada) return { tarefaId: verificada.id, motorId, nova: false };
+      return null;
     }
 
     await db.update(projetosCaptados).set({
@@ -7061,8 +7157,9 @@ export class GerenteAgentesService {
     // Resolver repoPath para a raiz do repositório
     const { repoRoot, projectSubdir } = await this.resolverRepoRootESubdir(config.repoPath);
 
-    // Branch de integração: convenção motor-v3-work/integration-<externalId>
-    const taskIdentifier = tarefa.externalId || `task-${tarefaId}`;
+    // Branch de integração: convenção motor-v3-work/integration-<identificador canônico>.
+    // Tarefa 1389 (irmão 3): fallback numérico em vez do prefixo sintético `task-` — o id canônico é sempre o numérico.
+    const taskIdentifier = tarefa.externalId || String(tarefaId);
     const integrationBranch = `motor-v3-work/integration-${taskIdentifier}`;
     const baseBranch = 'base-desenvolvimento';
 

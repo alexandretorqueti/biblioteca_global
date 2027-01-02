@@ -12,6 +12,15 @@ export interface PrimitiveContext {
   databaseTaskId?: number
   projectId?: number
   subtaskId?: number
+  /**
+   * Número sequencial da subtarefa na tarefa (`subtarefas.seq`, bloqueio 5510):
+   * a convenção de commit do Motor (`GitVerificationIntegrator.verifyAndIntegrate`)
+   * e o briefing do DEV (placeholder NUMSUBTAREFA) escrevem `subtarefa <seq>`,
+   * nunca o id bancário. O gate de entrega commitada precisa reconhecer AMBOS,
+   * senão fecha a porta (b) que ele mesmo ensina no re-brief corretivo.
+   * Aditivo: ausente = casa só pelo id (comportamento pré-5510).
+   */
+  subtaskSeq?: number
   executionId: string
   generation: number
   projectSlug: string

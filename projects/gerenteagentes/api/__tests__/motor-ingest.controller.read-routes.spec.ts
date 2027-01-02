@@ -97,6 +97,26 @@ describe('MotorIngestController — GET /gerenteagentes/motor/como-criar-tarefa'
     expect(json).not.toContain(SEGRED);
   });
 
+  // task-p2-1438 (postdeploy): regressão — respostas['400'] do contrato autodescrito
+  // deve descrever o corpo ApiError real ({ code, message, details }, HTTP 400)
+  // e NUNCA voltar a declarar 'statusCode' no corpo JSON.
+  it('respostas["400"] declara o corpo ApiError real sem propriedade statusCode', () => {
+    const { instance } = controllerComLecturas(null);
+    const contrato = instance.comoCriarTarefa() as Record<string, unknown>;
+    const post = (contrato.rotas as Array<Record<string, any>>)[0]!;
+    const resposta400: string = post.respostas['400'];
+    // Regressão estrita: nenhuma declaração 'statusCode' como campo do corpo
+    // (formato antigo '{ statusCode: 400, ... }'). A menção descritiva
+    // "sem propriedade statusCode no JSON" é intencional e não conta.
+    expect(resposta400).not.toMatch(/\{[^}]*statusCode/);
+    expect(resposta400).not.toMatch(/statusCode\s*:/);
+    expect(resposta400).toContain("{ code: 'VALIDATION_ERROR', message, details }");
+    expect(resposta400).toMatch(/HTTP 400/);
+    // Falhas inesperadas/infra permanecem sem marcador e reportáveis.
+    expect(resposta400).toMatch(/sem marcador/i);
+    expect(resposta400).toMatch(/reportáveis/i);
+  });
+
   it('declara que o token não expõe cancel/delete/deploy (fora de escopo do ingest)', () => {
     const { instance } = controllerComLecturas(null);
     const json = JSON.stringify(instance.comoCriarTarefa());

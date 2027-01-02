@@ -50,7 +50,7 @@ import { createAnalystModelChainResolver, createAnalystModelChainPairResolver, l
 import { createAnalystProviderModelMismatchAlert } from './analysis/ProviderModelMismatchAlert.js'
 import { ManagedDevelopmentPromptResolver } from './analysis/ManagedDevelopmentPromptResolver.js'
 import { DerivedTaskStatusResolver } from './status/DerivedTaskStatus.js'
-import { buildByStatusPayload, fetchCapacityWaitingTasks } from './status/CapacityWaitVisibility.js'
+import { buildByStatusPayload, buildRunningHonestyForTask, fetchCapacityWaitingTasks, withOrphanRunningQueue } from './status/CapacityWaitVisibility.js'
 import type { UrgentLockLifeReader } from './status/UrgentDrainWaitVisibility.js'
 import { fetchAwaitingUrgentWait } from './status/UrgentDrainWaitVisibility.js'
 import { WorkerActivityService } from './status/WorkerActivity.js'
@@ -76,6 +76,7 @@ import { TaskAdjustmentConsumer, TASK_ADJUSTMENT_REQUESTED } from './adjustment/
 import { ProjectGenerationWorker, GenerationClaimReconciler, GenerationTelegramNotifier } from './generation/index.js'
 import { FeatureSyncReconciler } from './features/feature-sync-reconciler.js'
 import { PostDeployYieldReconciler } from './monitor/PostDeployYieldReconciler.js'
+import { PostDeploySessionWatchdog } from './monitor/PostDeploySessionWatchdog.js'
 import { createReconcilerSyncConflictHook } from './features/feature-sync-reconciler-hook.js'
 import { createFeatureFixExhaustedHook } from './features/feature-fix-exhausted.js'
 import { AmbienteTesteReconciler } from './features/ambiente-teste-reconciler.js'
@@ -90,7 +91,7 @@ import { bootstrapMotorV3Catalog } from './db/bootstrap.js'
 import { warnOnMigrationJournalIntegrity } from './migrations/MigrationJournalIntegrity.js'
 import { normalizeModelNameOr } from './shared/modelNameNormalizer.js'
 import { classifyAnalysisSessionFailure } from './shared/analysisSessionFailureClassification.js'
-import { classifyFailureSignature, isBudgetFailureSignature, isSessionTakeoverError, SUPERSEDED_NEUTRAL_SIGNATURE } from './shared/failureSignature.js'
+import { classifyFailureSignature, isBudgetFailureSignature, isSessionTakeoverError } from './shared/failureSignature.js'
 
 import { RealtimeMutationBoundary } from './realtime/RealtimeMutationBoundary.js'
 import { RealtimeStatusDriftReconciler } from './realtime/RealtimeStatusDriftReconciler.js'
@@ -164,6 +165,7 @@ let deployOrphanBatchReconcilerTimer: NodeJS.Timeout | null = null
 let postDeployResumeTimer: NodeJS.Timeout | null = null
 // task-p2-1385 subtarefa 4: reconciliador do yield pós-deploy por reativação do pipeline.
 let postDeployYieldReconciler: PostDeployYieldReconciler | null = null
+let postDeploySessionWatchdog: PostDeploySessionWatchdog | null = null
 // Ciclo endurecido do reconciliador de batches órfãos (incidente 19/11):
 // try/catch independentes por fase + contagem de falhas consecutivas +
 // alerta Telegram. Instância única de processo (sobrevive a trocas de
@@ -451,12 +453,20 @@ async function start() {
     // provider reservado × modelo efetivo da sessão de análise (fail-open,
     // precedente do canal: `provider_config_unresolved` em console.warn JSON).
     const analystProviderMismatchAlert = createAnalystProviderModelMismatchAlert(pool)
+    // Tarefa 1389 (classe "normalizado por uma porta, cru pela porta irmã"): o
+    // id canônico de tarefa é o NUMÉRICO (`String(tarefa.id)`). Quem consome o
+    // resolver de status deve normalizar ANTES de chamar — nunca derivar do id
+    // sintético `task-<id>` que a UI monta quando external_id é NULL. O resolver
+    // casa `external_id = ? OR CAST(id AS CHAR) = ?`, então o id numérico resolve
+    // para toda tarefa (com ou sem external_id real). Sem stripping de prefixo:
+    // external_ids reais começam com `task-` (ex.: task-p2-1403).
     const resolveTaskNumericId = async (taskId: string): Promise<number | null> => {
       const [rows] = await pool.query<any[]>('SELECT id FROM tarefas WHERE external_id = ? LIMIT 1', [taskId])
       if (rows[0]?.id) return Number(rows[0].id)
       const numericId = Number(taskId.match(/(\d+)$/)?.[1])
       return Number.isInteger(numericId) ? numericId : null
     }
+
     const auditAnalyst = async (operation: () => Promise<void>): Promise<void> => {
       try { await operation() } catch (error) {
         console.warn('[Motor v3] Falha ao persistir auditoria da sessão do analista:', error instanceof Error ? error.message : String(error))
@@ -959,17 +969,11 @@ async function start() {
         }
       },
     })
-    const markSupersededRuntimeSession = (info: { sessionId: string }): void => {
-      if (!info.sessionId) return
-      void pool.query(
-        `UPDATE motor_agent_sessions
-            SET status='closed', close_reason='superseded_by:escalada', last_failure_signature=?, closed_at=NOW(), last_activity_at=NOW()
-          WHERE runtime_session_id=? AND status='active'`,
-        [SUPERSEDED_NEUTRAL_SIGNATURE, info.sessionId],
-      ).catch(error => {
-        console.warn('[Motor v3] Falha ao registrar supersede neutro da sessão anterior:', error instanceof Error ? error.message : String(error))
-      })
-    }
+    // As lanes monitor/postDeploy NÃO registram linhas próprias em
+    // `motor_agent_sessions` (apenas `development` e `baseline_fix` passam por
+    // `registerAgentSession`), portanto não há UPDATE a executar aqui.
+    // O supersede neutro real ocorre em `closeSupersededAgentSessions` e
+    // `closeSupersededAgentSessionByRuntime` (AgentSessionRegistry.ts).
     const monitorWorker = new WorkerLauncher({
       maxAttempts: Number(process.env.MOTOR_MONITOR_MAX_ATTEMPTS || 2),
       // Baseline pode executar npm ci e a suíte inteira; não compartilha o
@@ -1108,7 +1112,6 @@ async function start() {
       maxAttempts: Number(process.env.MOTOR_MONITOR_RESOLUTION_MAX_ATTEMPTS || 2),
       timeoutMs: Number(process.env.MOTOR_MONITOR_RESOLUTION_TIMEOUT_MS || 3600000),
       sandboxRoot: process.env.MOTOR_WORKTREE_ROOT || '/data/workspace/projects/codigofonte/biblioteca-global/.motor-v3-worktrees',
-      onSupersededPreviousSession: markSupersededRuntimeSession,
     })
     monitorResolutionConsumer = new MonitorResolutionConsumer(
       pool, worktreePreparer, monitorResolutionWorker, new MonitorPromptResolver(pool),
@@ -1196,7 +1199,6 @@ async function start() {
       timeoutMs: Number(process.env.MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS || 7_200_000),
       globalTimeoutMs: Number(process.env.MOTOR_POSTDEPLOY_TIMEOUT_CEILING_MS || 7_200_000),
       sandboxRoot: process.env.MOTOR_WORKTREE_ROOT || '/data/workspace/projects/codigofonte/biblioteca-global/.motor-v3-worktrees',
-      onSupersededPreviousSession: markSupersededRuntimeSession,
     })
     postDeployVerifier = new PostDeployVerifier(
       pool,
@@ -1536,6 +1538,14 @@ async function start() {
         intervalMs: Number(process.env.MOTOR_POSTDEPLOY_YIELD_INTERVAL_MS || 60_000),
       })
       postDeployYieldReconciler.start()
+    }
+    // task-p2-1385 subtarefa 5: watchdog de estagnação da sessão pós-deploy.
+    // Ciclo padrão 900_000ms (env MOTOR_POSTDEPLOY_WATCHDOG_INTERVAL_MS), nunca lança;
+    // progresso por activity.fingerprint ⇒ renova heartbeat; >=N ciclos sem mudança
+    // ⇒ restart por estagnação via primitivas canônicas do verifier (abort+purga+re-pend).
+    if (postDeployVerifier && !postDeploySessionWatchdog) {
+      postDeploySessionWatchdog = new PostDeploySessionWatchdog(pool, postDeployVerifier)
+      postDeploySessionWatchdog.start()
     }
     // task-p2-1168 (GF9): reconciliador da varredura base→feat (D12). A passada
     // única no boot roda antes do ciclo de órfãos de deploy para cobrir o crash
@@ -1954,11 +1964,20 @@ async function start() {
         // (capacityWaitQueue/capacityWaitVisible) de "Planejada parada" — sem
         // alterar o status derivado: quem deriva estado continua sendo
         // DerivedTaskStatusResolver.
+        // task-p2-1410 (subtarefa 3): honestidade da fila — subtarefas running
+        // sem lease viva e sem launcher ativo são expostas como "sem dono"
+        // (orphanRunningQueue) em vez de "Em execução" falso. O enriquecimento
+        // é aditivo sobre o payload canônico (buildByStatusPayload permanece a
+        // fonte única do status exibido).
         const capacityWaitQueue = await fetchCapacityWaitingTasks(pool)
+        // task-p2-1389: a rota chama buildByStatusPayload com exatamente 2 args
+        // (fonte única do status); enriquecimentos são ADITIVOS em sequência.
+        const byStatusPayload = buildByStatusPayload(executions, capacityWaitQueue)
+        const enrichedByStatusPayload = await withOrphanRunningQueue(byStatusPayload, pool, executions)
         // task-p2-1450 caso 1420 (subtarefa 1): motivo visível "aguardando tarefa urgente" quando a fila de retenção por dreno coincide com lock segurado por URGENTE VIVA. Campo aditivo do payload; level-triggered — some sozinho ao liberar o lock.
         const urgentDrainWaits = await fetchAwaitingUrgentWait(pool as never, urgentLockLifeHolder)
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify(buildByStatusPayload(executions, capacityWaitQueue, urgentDrainWaits)))
+        res.end(JSON.stringify(urgentDrainWaits.length > 0 ? { ...enrichedByStatusPayload, urgentDrainWaits } : enrichedByStatusPayload))
         return
       }
       
@@ -1988,8 +2007,21 @@ async function start() {
             [tarefa.id]
           ) as any[]
 
-          const execution = scheduler?.getActiveExecutions().find(e => e.taskId === taskId)
-          const status = await statusResolver.resolve(taskId)
+          // Irmão 2a — execuções ativas guardam o taskId com que foram criadas, e esse
+          // formato varia por origem da mensagem de fila. Comparar contra as representações
+          // canônicas da MESMA linha já localizada acima (external_id real E id numérico), em vez
+          // do parâmetro cru da URL. Decisão registrada no commit da tarefa 1389.
+          const canonicalRefs = [String(tarefa.id)]
+          if (tarefa.external_id != null && String(tarefa.external_id) !== '' && !canonicalRefs.includes(String(tarefa.external_id))) {
+            canonicalRefs.push(String(tarefa.external_id))
+          }
+          const execution = scheduler?.getActiveExecutions().find(e => canonicalRefs.includes(e.taskId))
+          // task-p2-1422 (subtarefa 1): execuções ativas reusadas pelo runningHonesty aditivo abaixo.
+          const activeExecutions = scheduler?.getActiveExecutions() ?? []
+          // Ponto canônico (critério principal): resolver recebe o ID NUMÉRICO da linha, não a string crua.
+          // Com external_id real o SQL do resolver casa CAST(t.id AS CHAR) = ? do mesmo jeito; sem
+          // external_id para de depender do prefixo sintético `task-` que a UI monta.
+          const status = await statusResolver.resolve(String(tarefa.id))
           const [capacityWaitRows] = await pool.query(
             `SELECT capacity_wait_phase AS phase, capacity_wait_reason_code AS reasonCode,
                     capacity_wait_limit_scope AS limitScope, capacity_wait_limit_value AS limitValue,
@@ -2019,12 +2051,18 @@ async function start() {
             }
             : null
 
+          // task-p2-1422 (subtarefa 1): honestidade da fila por tarefa — campo ADITIVO.
+          // Quem deriva `status` continua sendo o resolver; aqui só se expõe a pior
+          // classificação tri-estado entre as subtarefas running da tarefa (ou null).
+          const runningHonesty = await buildRunningHonestyForTask(pool, activeExecutions, canonicalRefs)
+
           res.writeHead(200, { 'Content-Type': 'application/json' })
           res.end(JSON.stringify({
             exists: true,
             ...tarefa,
             status,
             capacityWait,
+            runningHonesty,
             queueStatus: execution ? 'processing' : 'queued',
             subtasks: subtasksRows || [],
             recoveryEligibility: null, // O motor-v3 não tem dados de recuperação ainda
@@ -2229,14 +2267,8 @@ async function start() {
           res.end(JSON.stringify({ ok: false, error: 'message é obrigatório' }))
           return
         }
-        // Validar status: deployed ou completed
-        const currentStatus = await statusResolver.resolve(taskId)
-        if (currentStatus !== 'deployed' && currentStatus !== 'completed') {
-          res.writeHead(409, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ ok: false, error: `Ajuste permitido apenas para tarefas deployed ou completed (status atual: ${currentStatus})` }))
-          return
-        }
-        // Buscar ID numérico da tarefa
+        // Buscar ID numérico da tarefa ANTES de validar o status — o resolve precisa do id canônico,
+        // não do parâmetro cru (irmão 1; critério "mover lookup para antes do resolve").
         const [taskRows] = await pool.query<any[]>(
           `SELECT t.id FROM tarefas t WHERE t.external_id = ? OR CAST(t.id AS CHAR) = ? LIMIT 1`,
           [taskId, taskId],
@@ -2247,6 +2279,14 @@ async function start() {
           return
         }
         const databaseTaskId = Number(taskRows[0].id)
+
+        // Validar status: deployed ou completed — com o id canônico da linha (não a string crua).
+        const currentStatus = await statusResolver.resolve(String(databaseTaskId))
+        if (currentStatus !== 'deployed' && currentStatus !== 'completed') {
+          res.writeHead(409, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: false, error: `Ajuste permitido apenas para tarefas deployed ou completed (status atual: ${currentStatus})` }))
+          return
+        }
         // Calcular nextGeneration
         const [genRows] = await pool.query<any[]>(
           `SELECT COALESCE(MAX(generation), 0) AS max_generation FROM subtarefas WHERE tarefa_id = ?`,
@@ -2267,10 +2307,14 @@ async function start() {
           res.end(JSON.stringify({ ok: false, error: 'Queue não inicializada' }))
           return
         }
+        // Irmão 1 (parte b): o consumidor casa `external_id = ? OR CAST(id AS CHAR) = ?`, então
+        // despachar com o id canônico da linha evita que um parâmetro sintético `task-<id>` caia em
+        // task_not_found_or_invalid no TaskAdjustmentConsumer.
+        const canonicalTaskRef = String(databaseTaskId)
         const adjustmentMessage = createQueueMessage({
           type: TASK_ADJUSTMENT_REQUESTED,
-          taskId,
-          executionId: `exec-adjustment-${taskId}-gen${nextGeneration}-${Date.now()}`,
+          taskId: canonicalTaskRef,
+          executionId: `exec-adjustment-${canonicalTaskRef}-gen${nextGeneration}-${Date.now()}`,
           payload: { message, generation: nextGeneration },
         })
         await outboxPublisher.enqueue(adjustmentMessage)
@@ -2362,7 +2406,12 @@ async function start() {
           return
         }
 
-        const activeExecution = scheduler?.getActiveExecutions().find((execution) => execution.taskId === taskId)
+        // Irmão 2b — mesma normalização do ponto de cima: comparar contra as representações canônicas da linha já localizada. Decisão registrada no commit da tarefa 1389.
+        const canonicalRefsDelete = [String(task.id)]
+        if (task.external_id != null && String(task.external_id) !== '' && !canonicalRefsDelete.includes(String(task.external_id))) {
+          canonicalRefsDelete.push(String(task.external_id))
+        }
+        const activeExecution = scheduler?.getActiveExecutions().find((execution) => canonicalRefsDelete.includes(execution.taskId))
         if (activeExecution || task.analysis_started_at) {
           res.writeHead(400, { 'Content-Type': 'application/json' })
           res.end(JSON.stringify({ ok: false, error: `Tarefa ${taskId} ainda está em execução; cancele antes de excluir` }))
@@ -2528,6 +2577,7 @@ async function stopDurableServices(): Promise<void> {
   projectGenerationWorker?.stop()
   generationClaimReconciler?.stop()
   postDeployYieldReconciler?.stop() // task-p2-1385 subtarefa 4
+  postDeploySessionWatchdog?.stop() // task-p2-1385 subtarefa 5 — watchdog de estagnação pós-deploy
   featureSyncReconciler?.stop()
   ambienteTesteReconciler?.stop()
   reviewOutcomeReconciler?.stop()

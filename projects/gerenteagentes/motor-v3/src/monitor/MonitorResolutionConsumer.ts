@@ -68,12 +68,18 @@ interface TaskContextRow extends RowDataPacket {
  *   (marcador `{solucoes_conhecidas}`, ou apêndice quando o template não o
  *   traz); catálogo indisponível é tratado como "nenhuma solução conhecida";
  * - STATUS=RESOLVIDO com desbloqueio efetivo (`unblocked=true`, guarda de
- *   `resolved_at` já existente) → persiste via `registerResolution` (upsert por
- *   assinatura, com agente/modelo da execução), grava `recordApplication`
- *   vinculando solution_id → task/subtask (`used_existing` quando
- *   SOLUCAO_UTILIZADA_ID aponta para linha existente) e emite `tarefa_eventos`
- *   `monitor_solution_recorded`. Registro é best-effort: falha jamais impede ou
- *   atrasa o desbloqueio (mesma política do `safeRecord`).
+ *   `resolved_at` já existente) → decide PRIMEIRO se há reuso: quando
+ *   SOLUCAO_UTILIZADA_ID aponta para linha existente no catálogo, a aplicação é
+ *   vinculada a ela (`used_existing=1`) sem registrar nada novo; senão,
+ *   persiste via `registerResolution` (upsert por assinatura, com
+ *   agente/modelo da execução). No caminho de REUSO o incremento idempotente
+ *   (`recordReapplicationCount`, dedupe pelo par solution_id + block_event_id)
+ *   roda ANTES do registro da aplicação: depois do INSERT da aplicação a checagem
+ *   de dedupe encontraria sempre o próprio par recém-inserido e abortaria o UPDATE
+ *   do resolved_count. Em seguida grava `recordApplication` (com a trilha de
+ *   dedupe por bloqueio) e emite `tarefa_eventos` `monitor_solution_recorded`.
+ *   Registro é best-effort: falha jamais impede ou atrasa o desbloqueio
+ *   (mesma política do `safeRecord`).
  */
 export class MonitorResolutionConsumer {
   private readonly inFlight = new Set<number>()
@@ -243,6 +249,28 @@ export class MonitorResolutionConsumer {
         result = await this.worker.executeTask(execution, missionText, models, undefined, undefined, true)
       } finally {
         clearInterval(modelHeartbeat)
+      }
+      // Lanes sem handoffSessionOnTimeout (monitorResolutionWorker): se o
+      // launcher devolveu sessionHandedOff=true, a sessão anterior segue viva
+      // no Gateway e nenhuma sessão concorrente foi aberta. Não chamar
+      // applyVerdict/parseMonitorVerdict, não tratar como 'worker_sem_sucesso'
+      // e não registrar falha de capacidade/cooldown.
+      if (result.sessionHandedOff) {
+        await this.safeRecord(taskId, 'monitor_resolution_handed_off', {
+          blockId: blocker.id,
+          blockReason: blocker.block_reason,
+          previousSessionId: execution.sessionId ?? null,
+          candidateModel: result.model ?? models[0] ?? null,
+          attempts: result.attempts,
+          error: result.error ?? null,
+        })
+        await this.safeNotify(
+          taskId,
+          blocker.block_reason,
+          'A sessão anterior do Monitor segue viva em execução (handoff seguro; nenhuma segunda sessão concorrente foi aberta). O bloqueio permanece ativo para reavaliação posterior.',
+          blocker.id,
+        )
+        return
       }
       await this.safeRecord(taskId, 'monitor_resolution_finished', {
         blockId: blocker.id,
@@ -504,34 +532,52 @@ export class MonitorResolutionConsumer {
   ): Promise<void> {
     try {
       const erro = verdict.errorSummary || verdict.cause || blocker.block_reason
-      const registered = await this.solutions.registerResolution({
-        erro,
-        solucao: verdict.solutionSummary || verdict.correction || verdict.cause,
-        causa: verdict.cause || null,
-        correcao: verdict.correction || null,
-        agente: resolution.agentId,
-        modelo: resolution.model,
-        category: blocker.block_reason,
-        task_id: taskId,
-        subtask_id: blocker.subtarefa_id,
-        block_reason: blocker.block_reason,
-        block_event_id: blocker.id,
-      })
-      let solutionId = registered?.solution_id ?? null
+      // Decisão ANTES de registrar (subtarefa corretiva pós-deploy de
+      // monitor-solucoes-contagem-reuso-1): quando SOLUCAO_UTILIZADA_ID aponta
+      // para uma linha existente no catálogo, essa É a solução usada —
+      // revalidado aqui contra o banco. Nesse caminho NÃO se chama
+      // registerResolution: um upsert por assinatura criaria linha espúria ou
+      // incrementaria outra classe quando a assinatura difere da reaplicada,
+      // e causaria dupla contagem (+2 para um único bloqueio) quando coincide.
+      let registered: Awaited<ReturnType<MonitorSolutionCatalog['registerResolution']>> = null
+      let solutionId: number | null = null
       let usedExisting = false
-      // SOLUCAO_UTILIZADA_ID apontando para linha existente: a solução usada foi
-      // a já catalogada — o vínculo vai para ela e used_existing=1.
       if (verdict.usedSolutionId != null && await this.solutionExists(verdict.usedSolutionId)) {
-        // Subtarefa 2 da tarefa monitor-solucoes-contagem-reuso-1: reuso de linha já catalogada.
-        // O vínculo vai para a linha REAPLICADA com trilha do bloqueio que o motivou — o incremento de
-        // resolved_count dela é idempotente por block_event_id (recordReapplicationCount abaixo) e NUNCA
-        // passa pelo registerResolution, então não há dupla contagem do mesmo bloqueio: a assinatura nova
-        // registrada pela resolução continua cobrindo apenas a descoberta da classe.
         solutionId = verdict.usedSolutionId
         usedExisting = true
+      } else {
+        registered = await this.solutions.registerResolution({
+          erro,
+          solucao: verdict.solutionSummary || verdict.correction || verdict.cause,
+          causa: verdict.cause || null,
+          correcao: verdict.correction || null,
+          agente: resolution.agentId,
+          modelo: resolution.model,
+          category: blocker.block_reason,
+          task_id: taskId,
+          subtask_id: blocker.subtarefa_id,
+          block_reason: blocker.block_reason,
+          block_event_id: blocker.id,
+        })
+        solutionId = registered?.solution_id ?? null
       }
       if (solutionId == null || !Number.isInteger(solutionId) || solutionId <= 0) return
       const appliedBlockEventId = parseNullableNumericId(blocker.id) ?? undefined
+      // Subtarefa 2 da tarefa monitor-solucoes-contagem-reuso-1 + correção pós-deploy:
+      // no caminho de REUSO (registerResolution pulado acima) a linha reaplicada é quem
+      // ganha o incremento — não uma nova linha nem a assinatura da resolução atual.
+      // O incremento roda ANTES do INSERT da aplicação porque a dedupe do catálogo consulta
+      // `motor_solution_applications` pelo par `(solution_id, applied_block_event_id)`:
+      // depois do INSERT essa checagem sempre encontraria o próprio par recém-inserido e o
+      // UPDATE do resolved_count ficaria inalcançável. Redelivery do MESMO block_event_id
+      // não conta duas vezes (a segunda entrega vê o par gravado na primeira). Best-effort.
+      if (usedExisting && typeof this.solutions.recordReapplicationCount === 'function') {
+        try {
+          await this.solutions.recordReapplicationCount({ solution_id: solutionId, block_event_id: blocker.id })
+        } catch {
+          // Nunca transforma um reuso já registrado em falha visível ao desbloqueio.
+        }
+      }
       const applied = await this.solutions.recordApplication({
         solution_id: solutionId,
         // Trilha de dedupe do incremento de reuso por bloqueio (migration 0015). Persistida em toda aplicação; sem ela um redelivery não tem chave confiável para deduplicar.
@@ -544,14 +590,6 @@ export class MonitorResolutionConsumer {
         note: `bloqueio=${blocker.block_reason} blockId=${blocker.id}${verdict.usedSolutionId != null ? ` solucao_utilizada_id=${verdict.usedSolutionId}` : ''}`,
       })
       if (!applied) return
-      // Subtarefa 2 da tarefa monitor-solucoes-contagem-reuso-1: no caminho de REUSO a linha reaplicada é quem ganha o incremento — não uma nova linha nem a assinatura da resolução atual. Idempotência garantida dentro do catálogo pela checagem (solution_id, applied_block_event_id); best-effort como todo o registro.
-      if (usedExisting && typeof this.solutions.recordReapplicationCount === 'function') {
-        try {
-          await this.solutions.recordReapplicationCount({ solution_id: solutionId, block_event_id: blocker.id })
-        } catch {
-          // Nunca transforma um reuso já registrado em falha visível ao desbloqueio.
-        }
-      }
       const signature = registered?.signature ?? normalizeErrorSignature(erro)
       await this.safeRecord(taskId, 'monitor_solution_recorded', { solutionId, usedExisting, signature })
       // Subtarefa 7 (task-p2-1180): linha curta de resolução no chat da tarefa

@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { readFile } from 'node:fs/promises'
 import { describe, expect, it, vi } from 'vitest'
-import { PostDeployVerifier } from '../src/monitor/PostDeployVerifier.js'
+import { POSTDEPLOY_HANDOFF_PREFIX, PostDeployVerifier, postDeployHandoffCorrelationAnchor } from '../src/monitor/PostDeployVerifier.js'
 import type { PostDeployPromptResolver } from '../src/monitor/PostDeployPromptResolver.js'
 import type { QueueMessage } from '../src/queue/index.js'
 import type { WorkerLauncher } from '../src/worker-launcher/WorkerLauncher.js'
@@ -64,8 +64,14 @@ interface MockState {
   sqls: string[]
   /** INSERTs em motor_active_executions (evidência de TTL do lease). */
   leaseInserts: LeaseInsert[]
-  /** SQLs do outbox (retry de parede física). */
-  outboxInserts: Array<{ queue: string; executionId: string; payload: Record<string, unknown> }>
+  /** SQLs do outbox (retry de parede física / rearm de handoff pós-deploy). */
+  outboxInserts: OutboxUpsertCapture[]
+}
+
+/** Captura do UPSERT do outbox feita pelo mock — campos usados pelas asserções. */
+interface OutboxUpsertCapture {
+  sql: string
+  params?: unknown[]
 }
 
 function createState(overrides?: Partial<MockState>): MockState {
@@ -151,14 +157,12 @@ function createMockPool(state: MockState) {
         return [{}]
       }
 
-      // Outbox (retry de parede física / lane cheia)
+      // Outbox (retry de parede física / lane cheia / rearm de handoff).
+      // A captura guarda o SQL INTEIRO e os params posicionais na ordem canônica
+      // (message_id, type, destination_queue, task_id, execution_id,
+      // payload_json, …) — o contrato posicional é coberto pela suíte MySQL real.
       if (sqlLower.includes('insert into motor_outbox')) {
-        const args = params as unknown[]
-        state.outboxInserts.push({
-          queue: String(args[2] ?? ''),
-          executionId: String(args[4] ?? ''),
-          payload: JSON.parse(String(args[5] ?? '{}')),
-        })
+        state.outboxInserts.push({ sql, params: [...((params as unknown[]) ?? [])] })
         return [{}]
       }
 
@@ -182,6 +186,19 @@ function createMockPool(state: MockState) {
         const existing = state.verifications.find(v => v.batch_id === batchId)
         if (!existing || existing.status !== 'pending') return [{ affectedRows: 0 }]
         existing.status = 'running'
+        return [{ affectedRows: 1 }]
+      }
+
+      // Reagendamento running→pending (handoff seguro de sessão viva):
+      if (
+        sqlLower.includes('update motor_postdeploy_verifications')
+        && sqlLower.includes("set status = 'pending'")
+      ) {
+        const p = (params ?? []) as string[]
+        const batchId = p[p.length - 1]
+        const existing = state.verifications.find(v => v.batch_id === batchId)
+        if (!existing || existing.status !== 'running') return [{ affectedRows: 0 }]
+        existing.status = 'pending'
         return [{ affectedRows: 1 }]
       }
 
@@ -467,8 +484,12 @@ describe('Subtarefa 4 — timeout/parede física NUNCA é veredito do modelo', (
     // (3) Retry dentro de maxRetries (default 1): status técnico 'failed' +
     // mensagem de retry no outbox da fila dedicada.
     expect(state.outboxInserts.length).toBeGreaterThan(0)
-    expect(state.outboxInserts[0]!.queue).toBe('motor.postdeploy')
-    expect(state.outboxInserts[0]!.payload).toMatchObject({ batchId: 'batch-parede-timeout', retry: true })
+    // Params posicionais do insertOutboxMessage canônico (sem timestamp): [message_id,
+    // type, destination_queue, task_id, execution_id, payload_json, correlation_id,
+    // causation_id]. O contrato posicional completo é coberto pela suíte MySQL real.
+    const wallParams = state.outboxInserts[0]!.params as unknown[]
+    expect(wallParams[2]).toBe('motor.postdeploy')
+    expect(JSON.parse(String(wallParams[5]))).toMatchObject({ batchId: 'batch-parede-timeout', retry: true })
     // (4) NENHUM veredito do modelo aplicado: o status persistido é 'failed'
     // (técnico), jamais 'consistent'/'incongruent'/'inconclusive'.
     const row = state.verifications.find(v => v.batch_id === 'batch-parede-timeout')
@@ -533,8 +554,9 @@ describe('Subtarefa 4 — timeout/parede física NUNCA é veredito do modelo', (
     const row = state.verifications.find(v => v.batch_id === 'batch-inconclusivo-reschedule')
     expect(row).toBeDefined()
     // O retry é reprogramado no outbox (retry_count incrementado); o status
-    // permanece 'pending' até o retry exaurir.
-    expect(state.outboxInserts.some(o => o.payload.retry === true)).toBe(true)
+    // permanece 'pending' até o retry exaurir. Payload lido na posição 5 dos
+    // params posicionais canônicos do insertOutboxMessage.
+    expect(state.outboxInserts.some(o => JSON.parse(String((o.params as unknown[])[5])).retry === true)).toBe(true)
   })
 
   it('parsePostDeployVerdict: raw vazio ⇒ INCONCLUSIVO não-parseável (contrato do alerta)', () => {
@@ -618,5 +640,108 @@ describe('Subtarefa 4 — failureSignature: extensão aditiva não muda assinatu
     // Unknown
     expect(classifyFailureSignature({ text: 'O programador encerrou sem o marcador ::DONE::' })).toBe('unknown')
     expect(classifyFailureSignature({})).toBe('unknown')
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Regressão da subtarefa 1 (tarefa postdeploy-75184de0): o reagendamento do
+// handoff NÃO pode reaproveitar a tupla lógica `(type='DEPLOY_BATCH_SUCCEEDED',
+// task_id=message.taskId, correlation_id=message.correlationId ?? message.messageId)`
+// da mensagem consumida — em produção essa tupla colide com
+// `motor_outbox_logical_key_unique` e o INSERT vira no-op silencioso
+// (`ON DUPLICATE KEY UPDATE message_id = message_id`). A correção usa âncora
+// determinística PRÓPRIA por batch+fase + timestamp futuro gravado pela coluna
+// (`DATE_ADD(NOW(), INTERVAL ? SECOND)`) + rearm idempotente da mesma linha.
+// O comportamento real sob constraint UNIQUE é coberto pela suíte MySQL real;
+// aqui o mock captura SQL/params posicionais na ordem canônica do UPSERT.
+describe('PostDeployVerifier — reagendamento sessionHandedOff (postdeploy-75184de0, sub 1)', () => {
+  it('não grava veredito nem consome retry_count, mantém verificação pending e reagenda via outbox', async () => {
+    const state = createState()
+    const { verifier } = createMocks(state, {
+      success: false,
+      sessionHandedOff: true,
+      attempts: 1,
+      model: 'monitor-model',
+      error: 'Sessão anterior com run ativo; retomada transferida ao reconciliador',
+      response: 'VEREDITO: INCONCLUSIVO',
+    })
+
+    await verifier.handle(createSuccessMessage('batch-handoff-1'))
+
+    const eventNames = state.records.map(r => r.evento)
+    expect(eventNames).toContain('postdeploy_verification_handed_off')
+    expect(eventNames).not.toContain('postdeploy_physical_wall')
+    expect(eventNames).not.toContain('postdeploy_inconclusivo_rescheduled')
+    expect(eventNames).not.toContain('postdeploy_inconclusivo_notified')
+    expect(eventNames).not.toContain('postdeploy_consistente')
+    expect(eventNames).not.toContain('postdeploy_correction_task_created')
+
+    const verification = state.verifications.find(v => v.batch_id === 'batch-handoff-1')
+    expect(verification?.status).toBe('pending')
+    expect(verification?.verdict_json).toBeNull()
+    expect(verification?.retry_count).toBe(0)
+
+    // O UPSERT do handoff é a ÚNICA escrita no outbox nesta missão (o
+    // insertRetryOutbox cru foi substituído por upsertHandoffReschedule).
+    expect(state.outboxInserts).toHaveLength(1)
+    const captured = state.outboxInserts[0]!
+    const payload = JSON.parse(String((captured.params as unknown[])[5] ?? '{}')) as Record<string, unknown>
+    expect(payload).toMatchObject({
+      batchId: 'batch-handoff-1',
+      retry: true,
+      sessionHandedOff: true,
+    })
+
+    // ── Critérios da subtarefa 1 (postdeploy-75184de0) ──────────────────────
+    const params = captured.params as unknown[]
+    // Ordem posicional do upsertHandoffReschedule: [message_id, type,
+    // destination_queue, task_id, execution_id, payload_json, delaySec,
+    // correlation_id, causation_id, attempt(0), delaySec].
+    expect(params[1]).toBe('DEPLOY_BATCH_SUCCEEDED')
+    expect(params[2]).toBe('motor.postdeploy')
+    expect(params[3]).toBe('task-001')
+
+    // Âncora determinística PRÓPRIA por batch+fase — nunca a correlação da
+    // mensagem consumida (`msg-batch-handoff-1`), que colidia com o UNIQUE.
+    const correlationId = String(params[7] ?? '')
+    expect(correlationId.startsWith(POSTDEPLOY_HANDOFF_PREFIX)).toBe(true)
+    expect(correlationId).toContain(postDeployHandoffCorrelationAnchor('batch-handoff-1'))
+    expect(correlationId).not.toContain('msg-batch-handoff-1')
+
+    // Timestamp FUTURO gravado pela própria coluna (delay = histerese canônica
+    // do yield): DATE_ADD(NOW(), INTERVAL ? SECOND) presente no INSERT e no
+    // UPDATE de rearm; parâmetro de delay em segundos nas duas ocorrências.
+    const sqlLower = captured.sql.toLowerCase()
+    expect(sqlLower).toContain('date_add(now(), interval ? second)')
+    expect(Number(params[6])).toBeGreaterThan(0)
+
+    // Rearm idempotente da mesma linha lógica: status volta a 'pending',
+    // attempt zerado, published_at NULL e defer_count incrementado — sem tocar
+    // na linha original publicada (o dedupe final é LIKE ao prefixo de handoff).
+    expect(sqlLower).toContain("status = 'pending'")
+    expect(sqlLower).toContain('attempt = 0')
+    expect(sqlLower).toContain('published_at = null')
+    expect(sqlLower).toContain('defer_count = motor_outbox.defer_count + 1')
+  })
+
+  it('propaga deployKind da mensagem consumida para o payload do reagendamento', async () => {
+    const state = createState()
+    const { verifier } = createMocks(state, {
+      success: false,
+      sessionHandedOff: true,
+      attempts: 1,
+      model: 'monitor-model',
+      error: 'Sessão anterior com run ativo; retomada transferida ao reconciliador',
+      response: '',
+    })
+
+    const message = createSuccessMessage('batch-handoff-kind')
+    message.payload.deployKind = 'blue-green-api'
+    await verifier.handle(message)
+
+    expect(state.outboxInserts).toHaveLength(1)
+    const params = state.outboxInserts[0]!.params as unknown[]
+    const payload = JSON.parse(String(params[5])) as Record<string, unknown>
+    expect(payload).toMatchObject({ batchId: 'batch-handoff-kind', retry: true, sessionHandedOff: true, deployKind: 'blue-green-api' })
   })
 })

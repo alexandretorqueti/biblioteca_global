@@ -194,7 +194,7 @@ describe('waiter de revisão é reavaliado contra o domínio que conta leases re
     // lista com o gate de janela de swap (task-p2-1272/2121); 'urgent_in_flight'
     // com o gate de urgente em voo (task-p2-1278/2155) — espera longa por
     // urgência também merece alerta durável único.
-    expect(alertUpdate!.sql).toContain("IN ('provider_limit', 'global_limit', 'project_limit', 'review_capacity_wait', 'deploy_swap', 'urgent_in_flight')")
+    expect(alertUpdate!.sql).toContain("IN ('provider_limit', 'global_limit', 'project_limit', 'review_capacity_wait', 'plan_review_capacity_wait', 'deploy_swap', 'urgent_in_flight')")
     expect(alertUpdate!.params).toContain(500)
     alertFired = true
 

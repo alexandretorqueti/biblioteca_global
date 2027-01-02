@@ -153,7 +153,7 @@ export class WorkerConsoleAdapter {
    * portar um id fora deste adaptador (precedente PostDeployVerifier:
    * `abortSession?.({ sessionId:'', sessionKey, agentId })`).
    */
-  async abortSession(sessionId: string): Promise<{ aborted: boolean; error?: string }> {
+  abortSession = async (sessionId: string): Promise<{ aborted: boolean; error?: string }> => {
     if (!this.consoleApi || typeof this.consoleApi.abortSession !== 'function') {
       return { aborted: false, error: 'abort_unavailable' }
     }
