@@ -177,6 +177,7 @@ import {
   type TaskPlanReviewResumoDetalhe,
   type TaskPlanReviewRow,
 } from './calibracao-revisao-plano';
+import { montarSqlJanelaMediasModelos } from './calculadora-janela-medias-modelos';
 import { normalizeModelName } from './model-name-normalizer';
 
 /** Projeto de origem resolvido para listagem/detalhe de tarefas (subtarefa 3). */
@@ -3480,6 +3481,15 @@ export class GerenteAgentesService {
    * O JOIN exige `s.purpose = 'development'`, logo sessões 'baseline_fix' já
    * ficam fora do recorte (confirmado; não há outra origem de sessão aqui).
    *
+   * Filtro opcional de período (task-p2-1528): `de`/`ate` no formato YYYY-MM-DD
+   * refinam a janela sobre COALESCE(st.finalizada_em, s.closed_at) com bordas
+   * inclusivas ao dia inteiro — `>= 'de 00:00:00'` e `<= 'ate 23:59:59'`. Sem
+   * nenhum parâmetro, mantém o comportamento atual de 2 meses (retrocompatível
+   * com consumidores existentes). Validação via validarDataParam + inversão
+   * (400), mesmo padrão canônico de listarSolucoesMotor. A SQL montada vive no
+   * módulo puro `calculadora-janela-medias-modelos.ts`; shape da resposta e
+   * cálculo estatístico permanecem idênticos.
+   *
    * Agregação: por nome CANÔNICO — `normalizeModelName` (espelho fiel de
    * motor-v3/src/shared/modelNameNormalizer.ts) aplica-se à leitura, então o
    * legado fragmentado (aliases com/sem provider, variantes de quantização)
@@ -3492,23 +3502,22 @@ export class GerenteAgentesService {
    * shape da resposta { itens: [{modelo, media, temOutlier, maiorDesvio,
    * totalSubtarefas}] } é o contrato do front (RelatoriosModelosScreen).
    */
-  async listarMediasModelos(_projeto: ProjetoResumo) {
+  async listarMediasModelos(
+    _projeto: ProjetoResumo,
+    filtros: { de?: string; ate?: string } = {},
+  ) {
+    // Validação canônica (mesmo padrão de listarSolucoesMotor): formato real
+    // YYYY-MM-DD e bordas na ordem correta — malformado ou invertido → 400.
+    const de = this.validarDataParam(filtros.de, 'de');
+    const ate = this.validarDataParam(filtros.ate, 'ate');
+    if (de && ate && ate < de) {
+      throw new BadRequestException("Parâmetros 'de' e 'ate' invertidos: 'de' deve ser anterior a 'ate'.");
+    }
+    // O módulo puro já normaliza defensivamente undefined/null/vazio → sem borda.
     const db = await this.dbDoMotor();
-    const [resultado] = await db.execute(sql`
-      SELECT s.model AS modelo,
-             s.subtarefa_id AS subtarefaId,
-             s.opened_at AS sessaoAbertaEm,
-             s.closed_at AS sessaoFechadaEm,
-             COALESCE(st.duracao_segundos,
-                      TIMESTAMPDIFF(SECOND, st.iniciada_em, st.finalizada_em)) AS duracaoSegundos,
-             st.finalizada_em AS finalizadaEm
-        FROM subtarefas st
-        JOIN motor_agent_sessions s
-          ON s.subtarefa_id = st.id AND s.purpose = 'development'
-       WHERE st.status = 'verified'
-         AND COALESCE(st.finalizada_em, s.closed_at) >= DATE_SUB(NOW(), INTERVAL 2 MONTH)
-       ORDER BY s.subtarefa_id, s.closed_at DESC, s.id DESC
-    `);
+    const [resultado] = await db.execute(
+      sql.raw(montarSqlJanelaMediasModelos({ de, ate })),
+    );
     const rows = resultado as unknown as Array<{
       modelo: string | null;
       subtarefaId: number;
