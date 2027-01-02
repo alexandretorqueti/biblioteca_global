@@ -1,8 +1,14 @@
 # Contratos de API — Gerente Agentes
 
-**Versão:** 1.6 (2026-12-30)
+**Versão:** 1.7 (2027-01-01)
 **Base URL:** `/api/gerenteagentes` (API da plataforma)
 **Auth:** JWT de usuário autenticado (escopo do projeto via token)
+
+> **Nota v1.7 (2027-01-01):** adicionado o campo **aditivo** `awaitingUrgentTask`
+> em `tarefas-com-status` (por tarefa) e no `task` do `motor-detail` (§3.4) —
+> motivo "aguardando tarefa urgente" derivado no motor (lock `urgente-*` vivo ×
+> retenção por dreno no by-status), para o badge do Mapa de agentes explicar por
+> que uma tarefa despausada não anda (task-p2-1450 caso 1420, subtarefa 2/2622).
 
 > **Nota v1.6 (2026-12-30):** adicionada a [§11 Calibração da Revisão de Plano](#11-calibração-da-revisão-de-plano) —
 > GET `relatorios/calibracao-revisao-plano` (contadores por período sobre
@@ -677,6 +683,45 @@ Cobertura: `api/__tests__/calibracao-revisao-plano.spec.ts` (módulo puro),
 (service/controller + `task.planReview` presente com revisão e `null` sem
 revisão/tabela), com `gerenteagentes.service.motor-detail.spec.ts` e
 `task-detail-snapshot.schema.spec.ts` intactos.
+
+**Campo aditivo `awaitingUrgentTask` — "aguardando tarefa urgente" (task-p2-1450
+caso 1420, subtarefa 2/2622):** quando o dispatch de uma tarefa fica retido pelo
+dreno/swap do deploy enquanto uma **urgente viva** segura `motor_deploy_lock`
+(`locked_by='urgente-<external_id>'`), `tarefas-com-status` (por tarefa) e
+`motor-detail` (`task.awaitingUrgentTask`) passam a trazer o motivo derivado;
+caso contrário o campo é `null` (nunca omitido em ramos novos — consumidores
+antigos ignoram o campo extra e o shape anterior permanece válido).
+
+```json
+// awaitingUrgentTask (null quando não há urgente viva segurando dreno)
+{
+  "reasonCode": "awaiting_urgent_task",
+  "waitingForTaskId": "task-p2-1413-deploy-fix",
+  "lockedBy": "urgente-task-p2-1413-deploy-fix",
+  "since": "2026-12-30T15:58:00.000Z",
+  "urgentTitle": "Corrigir dreno do deploy da urgente"
+}
+```
+
+**Fonte única:** o motivo é DERIVADO NO MOTOR —
+`motor-v3/src/status/UrgentDrainWaitVisibility.ts` (`fetchAwaitingUrgentWait`,
+critério de vida da urgente sempre via `DeployRepository.urgentLockOwnerActive`)
+e exposto como campo aditivo `urgentDrainWaits` em
+`GET /api/motor/tasks/by-status` (subtarefa 1/2621). O service
+(`api/awaiting-urgent-task-view.ts` + `projeccaoAguardandoUrgentePorTarefa`)
+apenas normaliza o wire e cruza com `capacityWaitQueue` (retenção
+`deploy_drain`/`deploy_swap`) para saber QUAIS tarefas exibem o aviso — nenhuma
+regra é re-derivada na API. Level-triggered: ao liberar o lock, o motor para de
+projetar e o campo vira `null` sozinho, sem estado extra.
+
+Cobertura: `api/__tests__/gerenteagentes.service.awaiting-urgent-task.spec.ts`
+(motivo presente com dreno+lock urgente e `null` sem lock/motor legado, shape
+anterior intacto, fail-open com by-status offline, paridade de rótulo/códigos e
+de `buildAwaitingUrgentProjection` com `motor-v3/src/status/UrgentDrainWaitVisibility`),
+com `gerenteagentes.service.motor-detail.spec.ts`,
+`gerenteagentes.service.subtask-count.spec.ts` e
+`construir-snapshot-mapa.spec.ts` intactos (o snapshot WS não faz HTTP por
+tarefa — inalterado).
 
 
 ---
