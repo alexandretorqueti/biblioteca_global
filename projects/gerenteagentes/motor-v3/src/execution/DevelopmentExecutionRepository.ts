@@ -1230,6 +1230,29 @@ export class MySqlDevelopmentExecutionRepository {
   }
 
   /**
+   * Sessão 'baseline_fix' ativa da subtarefa (bloqueio 5466 / subtarefa 2605,
+   * 2026-12-31). O contrato do baseline-fix é editar o worktree de integração
+   * SEM commitar — quem commita é `persistBaselineCorrection`, conduzida pelo
+   * DevelopmentSessionRecoveryReconciler (que já varre purpose IN
+   * ('development','baseline_fix')). `hasActiveDevelopmentSession` filtra só
+   * purpose='development' e por isso IGNORAVA a sessão ativa: a reentrega pós
+   * -swap abria execução paralela, rodava baseline sobre a working tree suja e
+   * carimbava o commit limpo como verde. Este método é dedicado (sem tocar na
+   * semântica dos chamadores de hasActiveDevelopmentSession) e exige vínculo
+   * runtime_session_id: sessão ativa sem vínculo é a dead zone que o
+   * reconciliador fecha como órfã e nunca deve travar o fluxo para sempre.
+   */
+  async hasActiveBaselineFixSession(subtaskId: number): Promise<boolean> {
+    const [rows] = await this.pool.query<Array<RowDataPacket & { total: number | string }>>(
+      `SELECT COUNT(*) AS total FROM motor_agent_sessions mas
+        WHERE mas.subtarefa_id=? AND mas.status='active' AND mas.purpose='baseline_fix'
+          AND mas.runtime_session_id IS NOT NULL`,
+      [subtaskId],
+    )
+    return Number(rows[0]?.total ?? 0) > 0
+  }
+
+  /**
    * Adiamento durável de um SUBTASK_EXECUTION_REQUESTED descartado por
    * conflito com sessão DEV (incidente 2026-11-18: o requeue de 20:35:07 foi
    * ackado e perdido porque uma sessão órfã 'active' manteve o skip). Em vez

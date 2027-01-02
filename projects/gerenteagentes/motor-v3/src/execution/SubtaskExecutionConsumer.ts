@@ -220,6 +220,27 @@ export class SubtaskExecutionConsumer {
       await this.deferConflictingExecution(operationId, message, execution, 'development_session_recovery_owned')
       return
     }
+    // Bloqueio 5466 / subtarefa 2605 (2026-12-31): sessão 'baseline_fix' ativa é
+    // DONA do ciclo de vida da subtarefa — ela edita o worktree de integração sem
+    // commitar e quem commita é persistBaselineCorrection, conduzida pelo
+    // DevelopmentSessionRecoveryReconciler (que já varre purpose IN
+    // ('development','baseline_fix')). A checagem acima só vê purpose
+    // ='development' e por isso ignorava a 4291-equivalente: a reentrega pós-swap
+    // abria execução paralela, rodava baseline sobre a working tree suja e
+    // carimbava o commit limpo como verde. Aqui NÃO se cria sessão e NÃO se queima
+    // tentativa: adiamento durável com motivo próprio até o reconciliador concluir
+    // recoverBaselineFixSession + persistBaselineCorrection. Mensagens vindas do
+    // próprio reconciliador (recoverBaselineFixSession reentra em handle() com
+    // payload.recoveredSession=true, já sobre o commit limpo pós-commit) são o
+    // caminho legítimo de conclusão e não se auto-bloqueiam.
+    if (!message.payload.recoveredSession
+      && await this.repository.hasActiveBaselineFixSession?.(subtaskId)) {
+      await this.log(operationId, 2, message, {
+        phase: 'rejected', outcome: 'skipped', subtaskId, reasonCode: 'baseline_fix_session_recovery_owned',
+      })
+      await this.deferConflictingExecution(operationId, message, execution, 'baseline_fix_session_recovery_owned')
+      return
+    }
     // Proteção contra recriação de sessão após DONE processado.
     // Se uma sessão foi concluída com sucesso nos últimos 10 minutos,
     // rejeita a mensagem em vez de criar nova sessão concorrente.
@@ -1205,7 +1226,7 @@ export class SubtaskExecutionConsumer {
     operationId: string,
     message: QueueMessage,
     execution: SubtaskExecutionContext,
-    reason: 'development_session_recovery_owned' | 'development_session_already_completed' | 'live_lease_conflict_before_worker',
+    reason: 'development_session_recovery_owned' | 'development_session_already_completed' | 'live_lease_conflict_before_worker' | 'baseline_fix_session_recovery_owned',
   ): Promise<void> {
     const defer = (this.repository as typeof this.repository & {
       deferExecutionMessage?: (
@@ -1252,6 +1273,18 @@ export class SubtaskExecutionConsumer {
         await this.log(operationId, 3, message, {
           phase: 'rejected', outcome: 'skipped', subtaskId,
           reasonCode: 'conflict_exhausted_reconciler_owned_session',
+          result: { reason },
+        })
+        return
+      }
+      // Bloqueio 5466 / subtarefa 2605: mesma proteção para a sessão
+      // baseline_fix vinculada — o reconciliador conduz recoverBaselineFixSession
+      // + persistBaselineCorrection; terminalizar aqui mataria a correção de
+      // baseline em andamento e reabriria o caminho para o baseline sujo.
+      if (await this.repository.hasActiveBaselineFixSession?.(subtaskId)) {
+        await this.log(operationId, 3, message, {
+          phase: 'rejected', outcome: 'skipped', subtaskId,
+          reasonCode: 'conflict_exhausted_baseline_fix_owned',
           result: { reason },
         })
         return
