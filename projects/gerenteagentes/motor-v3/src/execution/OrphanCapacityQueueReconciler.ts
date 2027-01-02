@@ -749,6 +749,21 @@ export class OrphanCapacityQueueReconciler {
     }
     for (const row of rows) {
       try {
+        // postdeploy-28183c12 / subtarefa 2: wake só vale para RESÍDUO pós-crash.
+        // Com EXECUÇÃO VIVA da tarefa (lease não expirado em
+        // `motor_active_executions`) o runner owns a própria vaga e é o dono da
+        // limpeza do fact — acordar aqui seria redundante e arriscado. O guarda
+        // NÃO casa por execution_id: a espera plan_review nasce com um executionId
+        // de tentativa ANTERIOR ao crash/park (o fato preserva a identidade do run
+        // morto), enquanto a análise viva renova leases sob NOVO executionId;
+        // exigir igualdade nunca casaria e o guarda ficaria sempre vazio. Por isso
+        // qualquer lease vivo da tarefa conta como execução ativa; sem identity,
+        // idem (qualquer fase).
+        const [activeRows] = await this.pool.query<Array<RowDataPacket & { total: number | string }>>(
+          'SELECT COUNT(*) AS total FROM motor_active_executions ae WHERE ae.tarefa_id = ?',
+          [row.tarefa_id],
+        )
+        if (Number(activeRows[0]?.total ?? 0) > 0) continue
         if (await this.hasCapacityForWait(row)) {
           if (await this.resumePlanReviewWake(row)) {
             result.resumed++
@@ -1134,11 +1149,15 @@ export class OrphanCapacityQueueReconciler {
    * coordinator honra `message.executionId` e o replay do rascunho órfão só casa
    * quando a identidade bate.
    *
-   * Fallback sem identity (executionId NULL no fato): mantém-se o comando atual
-   * SOMENTE quando há subtasks (o resume não tem nada a retomar); sem subtasks,
-   * publicar TASK_RESUME_REQUESTED sem executionId criaria mensagem vazia/sem
-   * dono — nesse caso registra alerta durável e devolve false. Dedupe contra um
-   * resume pendente/em processamento no outbox evita tempestade entre ciclos.
+   * postdeploy-28183c12 / subtarefa 2: SEM identity E SEM subtasks, emite
+   * TASK_RESUME_REQUESTED com executionId vazio — é o re-drive canônico da fase de
+   * análise para tarefa pré-materialização (TaskCoordinator só aceita comandos de
+   * análise via ANALYSIS_COMMANDS; TASK_READY_FOR_PROGRAMMING cairia em
+   * DevelopmentExecutionConsumer.no_eligible_subtask = wasted wake). O coordinator
+   * decide o estado da própria sessão ao receber o resume (retoma draft órfão ou
+   * reinicia análise) — nunca fica vazio/sem dono por aqui. Com SUBTASKS a identidade
+   * persistida é obrigatória para casar o replay do rascunho (contrato ST1).
+   * Dedupe contra um resume pendente/em processamento no outbox evita tempestade.
    */
   private async resumePlanReviewWake(row: LimitWaitRow): Promise<boolean> {
     const connection = await this.pool.getConnection()
@@ -1164,19 +1183,23 @@ export class OrphanCapacityQueueReconciler {
         await connection.rollback()
         return false
       }
-      const executionId = row.analysis_execution_id ? String(row.analysis_execution_id).trim() : ''
+      let executionId = row.analysis_execution_id ? String(row.analysis_execution_id).trim() : ''
       if (!executionId) {
-        // Sem identity persistida não há retomada válida do draft órfão.
-        // Mantém-se o comando atual apenas se a tarefa JÁ tem subtasks (o resume
-        // não teria nada a retomar); sem subtasks, alerta durável em vez de uma
-        // mensagem vazia — nunca publicar TASK_RESUME_REQUESTED sem dono.
+        // postdeploy-28183c12 / subtarefa 2 (defeito B): espera plan_review sem
+        // identity persistida E sem subtasks é o caso canônico de pré-
+        // materialização — PlanReviewRunner.run() roda ANTES de
+        // persistAnalysis()/materializeDraftForExecution(), então a tarefa tem 0
+        // subtarefas. O re-drive correto dessa fase é TASK_RESUME_REQUESTED com
+        // executionId vazio; TaskCoordinator decide o estado da sessão ao receber.
         const [countRows] = await connection.query<Array<RowDataPacket & { total: number | string }>>(`
           SELECT COUNT(*) AS total FROM subtarefas WHERE tarefa_id = ? LIMIT 1
         `, [row.tarefa_id])
         const hasSubtasks = Number(countRows[0]?.total ?? 0) > 0
-        if (!hasSubtasks) {
+        if (hasSubtasks) {
+          // Com subtasks materializadas, identidade ausente não permite casar o
+          // replay do rascunho órfão (contrato ST1) — wake suprimido + alerta.
           await connection.rollback()
-          console.warn(`[Motor v3] Espera plan_review da tarefa ${row.task_external_id ?? row.tarefa_id} sem analysis_execution_id e sem subtasks — wake suprimido (alerta registrado)`)
+          console.warn(`[Motor v3] Espera plan_review da tarefa ${row.task_external_id ?? row.tarefa_id} sem analysis_execution_id e COM subtasks — wake suprimido (alerta registrado)`)
           await this.record(String(row.task_external_id ?? row.tarefa_id), 'plan_review_resume_suppressed_no_identity', {
             reasonCode: PLAN_REVIEW_CAPACITY_WAIT_REASON_CODE,
             taskIdNumeric: row.tarefa_id,

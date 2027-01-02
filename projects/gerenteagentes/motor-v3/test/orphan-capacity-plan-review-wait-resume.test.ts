@@ -10,6 +10,13 @@
 // ---------------------------------------------------------------------------
 import { describe, expect, it, vi } from 'vitest'
 import { OrphanCapacityQueueReconciler } from '../src/execution/OrphanCapacityQueueReconciler.js'
+// postdeploy-28183c12 / subtarefa 2: o harness casa EXATAMENTE o SQL exportado
+// pela decisão de vaga do projeto — se a query for refatorada sem atualizar os
+// testes, as rotas param de casar e os casos (i)/(ii) falham alto.
+import {
+  PLAN_REVIEW_PROJECT_COUNTS_SQL,
+  PLAN_REVIEW_PROJECT_LIMIT_SQL,
+} from '../src/review/PlanReviewExecutionLease.js'
 
 type Route = { match: string[]; params?: (p: unknown[]) => boolean; result: () => unknown }
 
@@ -56,6 +63,8 @@ interface HarnessOptions {
   pendingResume?: () => unknown[]
   /** Decisão de capacidade do escopo project (`motor.max_workers_per_project`). */
   projectCapacity?: () => unknown[][] | undefined
+  /** Leases vivos da tarefa em `motor_active_executions` (caso iv). */
+  activeExecutions?: () => unknown[]
 }
 
 function buildHarness(options: HarnessOptions = {}) {
@@ -70,20 +79,35 @@ function buildHarness(options: HarnessOptions = {}) {
       result: () => [options.planReviewRows ? options.planReviewRows() : []],
     },
     // Escopo project da revisão de plano (subtarefa 3): limite + contagens.
+    // postdeploy-28183c12 / subtarefa 2: match pela constante exportada — o
+    // harness passa a provar que o runner consulta EXATAMENTE estas queries.
     {
-      match: ["WHERE chave = 'motor.max_workers_per_project' LIMIT 1"],
+      match: [PLAN_REVIEW_PROJECT_LIMIT_SQL.replace(/\s+/g, ' ').trim()],
       params: p => options.projectCapacity !== undefined,
       result: () => [[{ limite: 2 }]],
     },
     {
-      match: ['AS active_subtasks'],
-      params: p => options.projectCapacity !== undefined,
+      match: [PLAN_REVIEW_PROJECT_COUNTS_SQL.replace(/\s+/g, ' ').trim()],
+      params: p => options.projectCapacity !== undefined && p.length === 2 && String(p[0]) === 'projeto-demo' && String(p[1]) === 'projeto-demo',
       result: () => [options.projectCapacity ? options.projectCapacity() : [[{ active_subtasks: 0, active_reviews: 0 }]]],
     },
     { match: ['FROM project_model_selection'], result: () => [[{ model: 'qwen4-35b-a3b', provider: 'vllm' }]] },
     { match: ['SET capacity_wait_phase = NULL'], result: () => [{ affectedRows: 1 }] },
     { match: ['SET capacity_wait_retry_at = DATE_ADD(NOW(), INTERVAL 2 MINUTE)'], result: () => [{ affectedRows: 1 }] },
     { match: ['SET capacity_wait_alert_at = NOW()'], result: () => [{ affectedRows: 1 }] },
+    // postdeploy-28183c12 / subtarefa 2 (caso iv): execução viva em
+    // `motor_active_executions` — o guarda do wake roda no pool. O MATCH NÃO
+    // exige casa por execution_id: a espera plan_review nasce com um executionId
+    // de tentativa ANTERIOR ao crash/park e a análise viva renova leases sob NOVO
+    // executionId, então o guarda precisa contar qualquer lease vivo da tarefa.
+    {
+      match: ['FROM motor_active_executions ae', 'WHERE ae.tarefa_id = ?'],
+      params: p => p.length === 1 && p[0] === 600,
+      // Convenção do harness (igual às rotas subtaskCount/pendingResume): a opção
+      // já devolve o valor resolvido completo ([rows]); embrulhar de novo criaria
+      // tripla aninhamento e o guarda leria undefined→0 por camada errada.
+      result: () => options.activeExecutions ? options.activeExecutions() : [[{ total: 0 }]],
+    },
   ]
   const connRoutes: Route[] = [
     { match: ['FROM motor_provider_limits'], result: () => options.providerLimits ? options.providerLimits() : [] },
@@ -208,6 +232,53 @@ describe('OrphanCapacityQueueReconciler — espera durável capacity_wait_phase=
     expect(findCall(h.poolCalls, 'SET capacity_wait_phase = NULL')).toBeUndefined()
   })
 
+  it('(iv) tarefa com execução viva em motor_active_executions não é acordada nem tem o fact limpo no ciclo', async () => {
+    const h = buildHarness({
+      planReviewRows: () => [planReviewWaiter()],
+      activeExecutions: () => [[{ total: 1 }]],
+      providerLimits: () => [[{ limite_analises: 9, limite_desenvolvimento: 9, limite_revisoes: 9, limite_execucao_total: 9 }]],
+      counts: () => ({ review_count: 0 }),
+    })
+    const res = await resumeLimits(h.reconciler)
+    expect(res).toEqual({ resumed: 0, alerts: 0 })
+    // O guarda consultou QUALQUER execução viva da tarefa — sem casa por
+    // executionId (o id persistido no fato é de tentativa anterior ao park;
+    // exigir igualdade nunca casaria com um lease vivo novo e o guarda ficaria
+    // sempre vazio).
+    const guardCall = findCall(h.poolCalls, 'FROM motor_active_executions ae', 'WHERE ae.tarefa_id = ?')
+    expect(guardCall).toBeDefined()
+    expect(guardCall!.params).toEqual([600])
+    // Sem wake e sem limpeza do fact — o runner vivo é o dono da limpeza.
+    expect(findCall(h.connCalls, 'INSERT INTO motor_outbox')).toBeUndefined()
+    expect(findCall(h.poolCalls, 'SET capacity_wait_phase = NULL')).toBeUndefined()
+
+    // Sem identity persistida no fato também vale qualquer lease vivo — e o
+    // guarda não pode ter caído para um match mais amplo (ex.: por fase) que
+    // capturasse a rota de outro teste do mesmo harness.
+    const h2 = buildHarness({
+      planReviewRows: () => [planReviewWaiter({ analysis_execution_id: null })],
+      activeExecutions: () => [[{ total: 1 }]],
+      providerLimits: () => [[{ limite_analises: 9, limite_desenvolvimento: 9, limite_revisoes: 9, limite_execucao_total: 9 }]],
+      counts: () => ({ review_count: 0 }),
+    })
+    const res2 = await resumeLimits(h2.reconciler)
+    expect(res2).toEqual({ resumed: 0, alerts: 0 })
+    const guardCall2 = findCall(h2.poolCalls, 'FROM motor_active_executions ae', 'WHERE ae.tarefa_id = ?')
+    expect(guardCall2!.params).toEqual([600])
+    expect(findCall(h.connCalls, 'INSERT INTO motor_outbox')).toBeUndefined()
+
+    // Com execução encerrada (total=0) e capacidade livre o wake volta a sair —
+    // confirma que o guarda não bloqueia por default.
+    const h3 = buildHarness({
+      planReviewRows: () => [planReviewWaiter()],
+      providerLimits: () => [[{ limite_analises: 2, limite_desenvolvimento: 2, limite_revisoes: 1, limite_execucao_total: 4 }]],
+      counts: () => ({ review_count: 0 }),
+    })
+    const res3 = await resumeLimits(h3.reconciler)
+    expect(res3).toEqual({ resumed: 1, alerts: 0 })
+    expect((findCall(h3.connCalls, 'INSERT INTO motor_outbox')!.params as unknown[])[1]).toBe('TASK_RESUME_REQUESTED')
+  })
+
   it('sem capacidade após 30min → emite alerta durável único; com alert_at já gravado não reemite', async () => {
     const oldSince = new Date(Date.now() - 35 * 60_000)
     const h1 = buildHarness({
@@ -295,10 +366,82 @@ describe('OrphanCapacityQueueReconciler — espera durável capacity_wait_phase=
     expect((insertCall!.params as unknown[])[4]).toBe('exec-analyze-task-plan-rev-600-attempt-1')
   })
 
-  it('sem analysis_execution_id e sem subtasks → suprimite wake com alerta durável (nunca mensagem vazia)', async () => {
+  it('(i) waiter scope=project com projeto SATURADO e provider livre NÃO é acordado (nem wake nem limpeza do fact)', async () => {
+    // Provider totalmente livre — se a reavaliação caísse na cadeia MONITOR o
+    // wake sairia. Quem decide é planReviewProjectCapacityDecision (limit=2,
+    // ativos=1+1 → sem vaga): a espera permanece intocada.
+    const h = buildHarness({
+      planReviewRows: () => [planReviewWaiter({ limit_scope: 'project' })],
+      projectCapacity: () => [[{ active_subtasks: 1, active_reviews: 1 }]],
+      providerLimits: () => [[{ limite_analises: 9, limite_desenvolvimento: 9, limite_revisoes: 9, limite_execucao_total: 9 }]],
+      counts: () => ({ review_count: 0 }),
+    })
+    const res = await resumeLimits(h.reconciler)
+    expect(res).toEqual({ resumed: 0, alerts: 0 })
+    expect(findCall(h.poolCalls, PLAN_REVIEW_PROJECT_LIMIT_SQL.replace(/\s+/g, ' ').trim())).toBeDefined()
+    expect(findCall(h.connCalls, 'INSERT INTO motor_outbox')).toBeUndefined()
+    expect(findCall(h.poolCalls, 'SET capacity_wait_phase = NULL')).toBeUndefined()
+  })
+
+  it('(ii) waiter scope=project com projeto LIVRE é acordado (wake ST1 + limpeza do fact)', async () => {
+    // Provider saturado de propósito — acordar exige que a vaga seja decidida
+    // pelo domínio do projeto (ativos=0+1 < limit=2), não pela cadeia MONITOR.
+    const h = buildHarness({
+      planReviewRows: () => [planReviewWaiter({ limit_scope: 'project' })],
+      projectCapacity: () => [[{ active_subtasks: 0, active_reviews: 1 }]],
+      providerLimits: () => [[{ limite_analises: 9, limite_desenvolvimento: 9, limite_revisoes: 9, limite_execucao_total: 9 }]],
+      counts: () => ({ review_count: 9 }),
+    })
+    const res = await resumeLimits(h.reconciler)
+    expect(res).toEqual({ resumed: 1, alerts: 0 })
+    const insertCall = findCall(h.connCalls, 'INSERT INTO motor_outbox')
+    expect(insertCall).toBeDefined()
+    expect((insertCall!.params as unknown[])[1]).toBe('TASK_RESUME_REQUESTED')
+    // Limpeza guardada por fase/motivo + damping mantidos no caminho canônico.
+    expect(findCall(h.poolCalls, "SET capacity_wait_phase = NULL", "capacity_wait_reason_code = ?")).toBeDefined()
+    expect(findCall(h.poolCalls, 'DATE_ADD(NOW(), INTERVAL 2 MINUTE)')).toBeDefined()
+  })
+
+  it('(iii) wake de tarefa sem subtasks publica TASK_RESUME_REQUESTED (nunca TASK_READY_FOR_PROGRAMMING)', async () => {
+    // Caso canônico pré-materialização SEM identity persistida no fato:
+    // PlanReviewRunner.run() ainda não rodou persistAnalysis/materialize — a
+    // retomada correta da fase de análise é TASK_RESUME_REQUESTED (comando do
+    // TaskCoordinator); o reconciler NUNCA emite o comando de desenvolvimento.
     const h = buildHarness({
       planReviewRows: () => [planReviewWaiter({ analysis_execution_id: null })],
       subtaskCount: () => [[{ total: 0 }]],
+      providerLimits: () => [[{ limite_analises: 9, limite_desenvolvimento: 9, limite_revisoes: 9, limite_execucao_total: 9 }]],
+      counts: () => ({ review_count: 0 }),
+    })
+    const res = await resumeLimits(h.reconciler)
+    expect(res).toEqual({ resumed: 1, alerts: 0 })
+    const insertCall = findCall(h.connCalls, 'INSERT INTO motor_outbox')
+    expect(insertCall).toBeDefined()
+    expect((insertCall!.params as unknown[])[1]).toBe('TASK_RESUME_REQUESTED')
+    // Nunca o wake de desenvolvimento (DevelopmentExecutionConsumer rejeitaria).
+    expect(findCall(h.connCalls, "'TASK_READY_FOR_PROGRAMMING'")).toBeUndefined()
+    // Dedupe ST1 consultado antes do insert; damping aplicado no caminho canônico.
+    expect(findCall(h.connCalls, "o.type = 'TASK_RESUME_REQUESTED'")).toBeDefined()
+    expect(findCall(h.poolCalls, "SET capacity_wait_phase = NULL", "capacity_wait_reason_code = ?")).toBeDefined()
+
+    // Tarefa JÁ materializada mantém o wake canônico de programação quando há
+    // identidade — comportamento existente preservado (regressão cruzada).
+    const h2 = buildHarness({
+      planReviewRows: () => [planReviewWaiter()],
+      providerLimits: () => [[{ limite_analises: 9, limite_desenvolvimento: 9, limite_revisoes: 9, limite_execucao_total: 9 }]],
+      counts: () => ({ review_count: 0 }),
+    })
+    const res2 = await resumeLimits(h2.reconciler)
+    expect(res2).toEqual({ resumed: 1, alerts: 0 })
+    const insert2 = findCall(h2.connCalls, 'INSERT INTO motor_outbox')
+    expect((insert2!.params as unknown[])[1]).toBe('TASK_RESUME_REQUESTED')
+    expect((insert2!.params as unknown[])[4]).toBe('exec-analyze-task-plan-rev-600-attempt-1')
+  })
+
+  it('sem analysis_execution_id e COM subtasks → suprimite wake com alerta durável (nunca mensagem vazia)', async () => {
+    const h = buildHarness({
+      planReviewRows: () => [planReviewWaiter({ analysis_execution_id: null })],
+      subtaskCount: () => [[{ total: 3 }]],
       providerLimits: () => [[{ limite_analises: 2, limite_desenvolvimento: 2, limite_revisoes: 1, limite_execucao_total: 4 }]],
       counts: () => ({ review_count: 0 }),
     })
@@ -313,21 +456,6 @@ describe('OrphanCapacityQueueReconciler — espera durável capacity_wait_phase=
       'motor',
       expect.objectContaining({ reasonCode: 'plan_review_capacity_wait' }),
     )
-
-    // Com subtasks existentes o fallback mantém o comando atual (wake sai sem
-    // executionId sintético — a mensagem leva o vazio e o coordinator rejeita
-    // com gate próprio; aqui validamos apenas que NÃO é suprimido nem alerta).
-    const h2 = buildHarness({
-      planReviewRows: () => [planReviewWaiter({ analysis_execution_id: null })],
-      subtaskCount: () => [[{ total: 3 }]],
-      providerLimits: () => [[{ limite_analises: 2, limite_desenvolvimento: 2, limite_revisoes: 1, limite_execucao_total: 4 }]],
-      counts: () => ({ review_count: 0 }),
-    })
-    const res2 = await resumeLimits(h2.reconciler)
-    expect(res2).toEqual({ resumed: 1, alerts: 0 })
-    const insertCall = findCall(h2.connCalls, 'INSERT INTO motor_outbox')
-    expect(insertCall).toBeDefined()
-    expect((insertCall!.params as unknown[])[1]).toBe('TASK_RESUME_REQUESTED')
   })
 
 })
