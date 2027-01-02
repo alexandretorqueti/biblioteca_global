@@ -2476,10 +2476,21 @@ export class PostDeployVerifier {
       }
     }
 
-    // ── Gate de reutilização de sessão por commit (task-p2-1463, sub 2) ──
-    // Antes de criar qualquer sessão nova (primeira rodada, retry ou retomada
-    // level-triggered bootScan/resumePendingRetries), verifica se já existe
-    // outra verificação pós-deploy para o mesmo `deploy_batches.expected_commit`.
+    // ── Gate de reutilização de sessão por commit (task-p2-1463, sub 2; corretiva postdeploy-3ad93856 / sub 2) ──
+    // Antes de criar qualquer sessão nova (primeira rodada, retry, retry-scan,
+    // refação manual ou retomada level-triggered bootScan/resumePendingRetries),
+    // verifica se já existe alguma verificação pós-deploy para o mesmo
+    // `deploy_batches.expected_commit`. A varredura INCLUI O PRÓPRIO BATCH
+    // (`includeCurrentBatch: true`): a chave embute o slug do modelo da cadeia
+    // e, quando a capacidade troca de modelo entre lançamentos, a key que seria
+    // gerada agora difere da persistida — excluir o batch corrente deixava o
+    // lookup cego exatamente nesse cenário (duas sessões concorrentes para o
+    // mesmo commit no lote deploy-e547d365). Sessões anteriores DO MESMO lote só
+    // são candidatas quando sua lease de intenção já venceu (guarda canônica
+    // `intent_lease_expires_at > NOW()` exclui claim em andamento); a intenção
+    // VIVA da execução corrente nunca é candidata dela mesma e quem decide a
+    // corrida claim×gate continua sendo o CAS. O formato da sessionKey NÃO muda:
+    // a independência de modelo vive no lookup por COMMIT, não na chave.
     // Só roda quando o fluxo de retry/pausa/parede acima NÃO já selecionou uma
     // sessão para retomar (`resumeInSameSession === null`).
     let commitReusePromptOverride: string | null = null
@@ -2492,6 +2503,7 @@ export class PostDeployVerifier {
             pool: this.pool,
             expectedCommit,
             excludeBatchId: batchId,
+            includeCurrentBatch: true,
             fallbackAgentId: (tasks[0]?.agent_id || '').trim() || null,
           })
         } catch (lookupError) {

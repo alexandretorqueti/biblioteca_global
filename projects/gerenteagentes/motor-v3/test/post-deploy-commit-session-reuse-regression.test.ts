@@ -18,6 +18,13 @@ import type { OperationLogger } from '../src/commands/index.js'
  *  3) candidato inconclusivo   ⇒ resumeInSameSession com mensagem de refazer análise + SHA
  *  4) sem candidato            ⇒ sessão nova criada (fluxo atual, newSessionCreated: true)
  *  5) candidato dead (404)     ⇒ sessão nova criada com auditoria (newSessionCreated: true)
+ *
+ * Estendido pela corretiva postdeploy-3ad93856 / sub 2 — o lookup por commit é
+ * INDEPENDENTE DO SLUG DO MODELO E INCLUI O PRÓPRIO BATCH:
+ *  - a varredura envia `includeCurrentBatch` ao findPostDeploySessionsByCommit;
+ *    sessões anteriores do MESMO lote (lease vencida) são candidatas quando a key
+ *    que seria gerada com o modelo corrente difere da persistida;
+ *  - sonda usa o agentId DERIVADO DA PRÓPRIA KEY (R4), igual no caminho cross-batch.
  */
 
 const EXPECTED_COMMIT = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
@@ -50,7 +57,10 @@ interface MockCandidateRow {
   updated_at: string
 }
 
+type MockLookupCall = { sql: string; params?: unknown[] }
+
 interface MockState {
+  lookupCalls?: MockLookupCall[]
   verifications: MockVerificationRow[]
   candidates: MockCandidateRow[]
   expectedCommit: string | null
@@ -69,6 +79,7 @@ function createState(overrides?: Partial<MockState>): MockState {
     records: [],
     notifications: [],
     outboxInserts: [],
+    lookupCalls: [],
     ...overrides,
   }
 }
@@ -94,8 +105,10 @@ function createMockPool(state: MockState) {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       const sqlLower = sql.toLowerCase().trim()
 
-      // Lookup de candidatos por commit (findPostDeploySessionsByCommit)
+      // Lookup de candidatos por commit (findPostDeploySessionsByCommit) —
+      // registra a chamada para asserções do escopo mesmo-batch.
       if (sqlLower.includes('from motor_postdeploy_verifications pv') && sqlLower.includes('inner join deploy_batches db')) {
+        state.lookupCalls?.push({ sql, params })
         return [state.candidates]
       }
       // resolveExpectedCommitForBatch
@@ -425,5 +438,46 @@ describe('task-p2-1463 — regressão do gate de reutilização de sessão por c
       newSessionCreated: true,
     })
     expect(String(evt?.payload?.probeReason ?? '')).not.toBe('')
+  })
+
+  // ── Corretiva postdeploy-3ad93856 / sub 2: lookup independente do slug de modelo e mesmo-batch ──
+
+  it('(6) sessão anterior do MESMO batch com outro slug na key ⇒ sonda + attach_and_wait (nenhuma segunda sessão)', async () => {
+    const batchId = 'batch-commit-mesmo-modelo-trocado'
+    // A própria linha do lote corrente carrega a sessionKey da rodada ANTERIOR,
+    // gerada com OUTRO modelo (slug diferente no meio da chave) — exatamente o
+    // cenário de troca de modelo na cadeia de capacidade que cegava o lookup.
+    const state = createState({
+      candidates: [{
+        batch_id: batchId,
+        expected_commit: EXPECTED_COMMIT,
+        session_key: `agent:programador-senior:analysis-monitor-qwen4-35b-a3b-cpu-${batchId}`,
+        status: 'running',
+        has_verdict: 0,
+        updated_at: '2027-01-01T08:00:00Z',
+      }],
+    })
+    const { verifier, executeTask } = createMocks(state, { rescueConsoleApi: consoleAlive() })
+
+    await verifier.handle(createMessage(batchId))
+
+    expect(executeTask).not.toHaveBeenCalled()
+    const evt = state.records.find(r => r.evento === 'postdeploy_commit_session_attached_wait')
+    expect(evt?.payload).toMatchObject({ batchId, expectedCommit: EXPECTED_COMMIT, newSessionCreated: false })
+  })
+
+  it('(7) varredura envia includeCurrentBatch ao lookup por commit', async () => {
+    const batchId = 'batch-commit-scope'
+    const state = createState({ candidates: [] })
+    const { verifier } = createMocks(state, { rescueConsoleApi: consoleDead() })
+
+    await verifier.handle(createMessage(batchId))
+
+    const call = state.lookupCalls?.[0]
+    expect(call).toBeDefined()
+    // O SQL do mesmo-batch NÃO exclui o batch corrente (`<> ?` ausente)... 
+    expect(String(call?.sql ?? '')).not.toContain('pv.batch_id <> ?')
+    // ...mas mantém a guarda canônica de lease de intenção vencida/nula.
+    expect(String(call?.sql ?? '')).toContain('(pv.intent_lease_expires_at IS NULL OR pv.intent_lease_expires_at < NOW())')
   })
 })
