@@ -40,8 +40,8 @@ export type PostDeployKind = 'blue-green-api' | 'script' | 'container-rebuild' |
 const POST_DEPLOY_KINDS: readonly string[] = ['blue-green-api', 'script', 'container-rebuild', 'manual']
 import { createPostDeploySessionProbe, type PostDeploySessionProbeResult, type PostDeploySessionProbeStatus } from '../shared/postDeploySessionProbe.js'
 import {
-  findPostDeploySessionsByCommit,
-  decidePostDeployCommitSessionAction,
+  findPostDeployBatchOrCommitSessions,
+  decidePostDeployGuardedSessionAction,
 } from '../shared/postDeployCommitSessionLookup.js'
 import { classifyFailureSignature, computeLaneFullDeferBase, computeLaneFullDeferSignature, isBudgetFailureSignature, failureSignatureLabel, isDatabaseFailureError } from '../shared/failureSignature.js'
 import { parseWallVerdictSignature, WALL_LIMBO_PENDING_WHERE_SQL, WALL_SIGNATURE_FROM_VERDICT_SQL, isWallPhysicalSignature } from '../shared/postDeployWallRetry.js'
@@ -2476,34 +2476,37 @@ export class PostDeployVerifier {
       }
     }
 
-    // ── Gate de reutilização de sessão por commit (task-p2-1463, sub 2; corretiva postdeploy-3ad93856 / sub 2) ──
-    // Antes de criar qualquer sessão nova (primeira rodada, retry, retry-scan,
-    // refação manual ou retomada level-triggered bootScan/resumePendingRetries),
-    // verifica se já existe alguma verificação pós-deploy para o mesmo
-    // `deploy_batches.expected_commit`. A varredura INCLUI O PRÓPRIO BATCH
-    // (`includeCurrentBatch: true`): a chave embute o slug do modelo da cadeia
-    // e, quando a capacidade troca de modelo entre lançamentos, a key que seria
-    // gerada agora difere da persistida — excluir o batch corrente deixava o
-    // lookup cego exatamente nesse cenário (duas sessões concorrentes para o
-    // mesmo commit no lote deploy-e547d365). Sessões anteriores DO MESMO lote só
-    // são candidatas quando sua lease de intenção já venceu (guarda canônica
-    // `intent_lease_expires_at > NOW()` exclui claim em andamento); a intenção
-    // VIVA da execução corrente nunca é candidata dela mesma e quem decide a
-    // corrida claim×gate continua sendo o CAS. O formato da sessionKey NÃO muda:
-    // a independência de modelo vive no lookup por COMMIT, não na chave.
-    // Só roda quando o fluxo de retry/pausa/parede acima NÃO já selecionou uma
-    // sessão para retomar (`resumeInSameSession === null`).
+    // ── Gate de reutilização de sessão por commit (task-p2-1463, sub 2) ──
+    // Antes de criar qualquer sessão nova (primeira rodada, retry ou retomada
+    // level-triggered bootScan/resumePendingRetries), verifica se já existe
+    // verificação pós-deploy com sessão conhecida para o mesmo
+    // `deploy_batches.expected_commit` — INCLUINDO o batch corrente
+    // (task-p2-1463 correção sub 1: a sessão aberta do PRÓPRIO lote era o alvo
+    // que faltava; excluir o batch deixava o único caminho ser o probe da
+    // preservedKey, cujo fallback unknown/dead era fail-open p/ create_new —
+    // duas sessões concorrentes no deploy-e547d365 com modelos diferentes da
+    // cadeia, 11:51:10Z e 12:08:50Z). A linha do lote corrente só entra quando
+    // ainda não tem veredito (lote com veredito fechou rodada — o retry
+    // legítimo reexecuta, contrato do resgate órfão (h)).
+    // Guarda da sonda (critério 2): `unknown`/erro transitório com a linha do
+    // LOTE CORRENTE mostrando INDICADOR DE VIDA (heartbeat_at fresco da lane —
+    // o caso do incidente: heartbeat 14:08:47Z vivo enquanto a 2ª sessão era
+    // criada) NUNCA vira create_new — aplica hold/re-pendência com histerese
+    // (level-triggered, o próximo ciclo re-sonda; heartbeat vencendo, a guarda
+    // solta a linha e o retry legítimo segue); create_new só com morte
+    // comprovada (dead/404) ou ausência real de candidata.
     let commitReusePromptOverride: string | null = null
     if (resumeInSameSession === null) {
       const expectedCommit = await this.resolveExpectedCommitForBatch(batchId)
       if (expectedCommit) {
-        let candidates: Awaited<ReturnType<typeof findPostDeploySessionsByCommit>> = []
+        let candidates: Awaited<ReturnType<typeof findPostDeployBatchOrCommitSessions>> = []
         try {
-          candidates = await findPostDeploySessionsByCommit({
+          candidates = await findPostDeployBatchOrCommitSessions({
             pool: this.pool,
             expectedCommit,
-            excludeBatchId: batchId,
-            includeCurrentBatch: true,
+            batchId,
+            currentExecutionId: String(message.executionId ?? '').trim() || null,
+            heartbeatStaleSeconds: this.heartbeatStaleSeconds,
             fallbackAgentId: (tasks[0]?.agent_id || '').trim() || null,
           })
         } catch (lookupError) {
@@ -2529,7 +2532,46 @@ export class PostDeployVerifier {
             }
           }
         }
-        const decision = decidePostDeployCommitSessionAction({ candidate, probeStatus })
+        const decision = decidePostDeployGuardedSessionAction({ candidate, probeStatus })
+        if (decision.action === 'hold_for_probe_unknown' && decision.candidate) {
+          // Sonda transitória sobre candidata do LOTE CORRENTE com heartbeat
+          // fresco: sem prova de morte jamais se abre segunda sessão — hold com
+          // histerese (re-pendência CAS sem consumir retry_count + reemissão
+          // futura, mesma mecânica do attach/yield) e trilha auditada.
+          const waitAtMs = Date.now() + this.yieldRequeueDelayMs
+          const waitMessage = createQueueMessage({
+            type: 'DEPLOY_BATCH_SUCCEEDED',
+            taskId: String(message.taskId || '').trim() || batchId,
+            executionId: boundedPostdeployId(`postdeploy-guard-hold-${batchId}-${waitAtMs}`),
+            correlationId: `${yieldCorrelationAnchor(batchId)}${waitAtMs}`,
+            causationId: message.messageId,
+            timestamp: new Date(waitAtMs).toISOString(),
+            payload: { batchId, retry: true },
+          })
+          const repended = await this.rependRunningToPendingForYield(batchId)
+          if (repended) {
+            try {
+              await this.insertRetryOutbox(this.pool, waitMessage, { respectMessageTimestamp: true })
+            } catch (outboxError) {
+              console.error(`[PostDeployVerifier] Guarda anti-duplicação hold — falha ao re-enfileirar batch ${batchId}:`, outboxError instanceof Error ? outboxError.message : String(outboxError))
+            }
+          }
+          await this.safeRecord(batchId, 'postdeploy_commit_session_hold_unknown', {
+            batchId,
+            expectedCommit,
+            ...decision.audit,
+            probeReason,
+            reason: decision.reason,
+            retryCountConsumed: false,
+            repended,
+            newSessionCreated: false,
+          })
+          await this.logOperation(batchId, 'decision', 'executed', message, {
+            reasonCode: 'postdeploy_commit_session_hold_unknown',
+            result: { batchId, expectedCommit, ...decision.audit, probeReason, reason: decision.reason, newSessionCreated: false },
+          })
+          return
+        }
         if (decision.action === 'attach_and_wait' && decision.candidate) {
           await this.persistMonitorSessionKey(batchId, decision.candidate.sessionKey)
           const waitAtMs = Date.now() + this.yieldRequeueDelayMs

@@ -487,7 +487,7 @@ describe('task-p2-1463 — regressão do gate de reutilização de sessão por c
     expect(evt?.payload).toMatchObject({ batchId, expectedCommit: EXPECTED_COMMIT, newSessionCreated: false })
   })
 
-  it('(7) varredura envia includeCurrentBatch ao lookup por commit', async () => {
+  it('(7) varredura cobre o batch corrente (guarda do lote) e mantém a guarda de lease', async () => {
     const batchId = 'batch-commit-scope'
     const state = createState({ candidates: [] })
     const { verifier } = createMocks(state, { rescueConsoleApi: consoleDead() })
@@ -496,10 +496,16 @@ describe('task-p2-1463 — regressão do gate de reutilização de sessão por c
 
     const call = state.lookupCalls?.[0]
     expect(call).toBeDefined()
-    // O SQL do mesmo-batch NÃO exclui o batch corrente (`<> ?` ausente)... 
-    expect(String(call?.sql ?? '')).not.toContain('pv.batch_id <> ?')
-    // ...mas mantém a guarda canônica de lease de intenção vencida/nula.
-    expect(String(call?.sql ?? '')).toContain('(pv.intent_lease_expires_at IS NULL OR pv.intent_lease_expires_at < NOW())')
+    const sql = String(call?.sql ?? '')
+    // A guarda do lote corrente INCLUI o batch corrente por ramo dedicado
+    // (`pv.batch_id = ?` com heartbeat fresco + sem veredito + não-intenção da
+    // execução atual) — evolução da corretiva postdeploy-3ad93856/1798815213759
+    // que unifica cobertura mesmo-batch + cross-batch numa única varredura.
+    expect(sql).toContain('pv.batch_id = ?')
+    // Guarda canônica de lease de intenção vencida/nula preservada (ramo cross-batch).
+    expect(sql).toContain('(pv.intent_lease_expires_at IS NULL OR pv.intent_lease_expires_at < NOW())')
+    // Critério 2: indicador de vida da lane (heartbeat fresco) gating o batch corrente.
+    expect(sql).toContain('heartbeat_at')
   })
 })
 

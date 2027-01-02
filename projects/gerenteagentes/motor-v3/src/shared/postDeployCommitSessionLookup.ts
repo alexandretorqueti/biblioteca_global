@@ -55,6 +55,16 @@ export type PostDeployCommitSessionAction =
   | 'attach_and_wait'
   | 'send_redo_verdict_message'
   | 'send_retry_analysis_message'
+  /**
+   * task-p2-1463 correção sub 1: NUNCA produzido pela matriz canônica
+   * (`decidePostDeployCommitSessionAction` — contratos unknown→create_new
+   * preservados); exclusivo de `decidePostDeployGuardedSessionAction` quando a
+   * sonda devolve `unknown` PARA A LINHA DO BATCH CORRENTE com indicador de
+   * vida (lease viva da lane OU heartbeat dentro da janela). Sem prova de
+   * morte não se cria segunda sessão — o caller aplica hold/re-pendência com
+   * histerese (level-triggered: o próximo ciclo re-sonda).
+   */
+  | 'hold_for_probe_unknown'
   | 'create_new'
 
 /** Registro de auditoria devolvido junto com a decisão. */
@@ -174,6 +184,177 @@ export async function findPostDeploySessionsByCommit(
 export interface DecidePostDeployCommitSessionInput {
   candidate: PostDeployCommitSessionCandidate | null | undefined
   probeStatus: PostDeploySessionProbeStatus | null | undefined
+}
+
+/**
+ * Guarda do batch corrente (task-p2-1463 correção, batch deploy-e547d365):
+ * localiza a sessão do PRÓPRIO lote (key persistida/intenção) quando o probe da
+ * preservedKey no fluxo retry não rodou (veredito terminal não-parede, key
+ * gravada só na coluna de intenção, ou retomada por outro caminho). Sem isso, o
+ * único caminho que enxergava a sessão do próprio batch era o probe da
+ * preservedKey, cujo fallback unknown/dead era fail-open para create_new — duas
+ * sessões concorrentes no mesmo commit.
+ *
+ * Diferenças deliberadas vs. `POST_DEPLOY_COMMIT_SESSION_LOOKUP_SQL` (que
+ * permanece intacta — contrato pinado em post-deploy-commit-session-lookup):
+ *  - INCLUI o batch corrente (o histórico permanece só com lease morta, mesma
+ *    guarda canônica de claim em andamento);
+ *  - exige `verdict_json IS NULL` na linha corrente: lote com veredito final já
+ *    fechou rodada (o retry legítimo reexecuta — contrato do resgate órfão (h));
+ *  - calcula `live_owner`: existe lease `postdeploy_monitor` VIVA de OUTRA
+ *    execução do mesmo batch (heartbeat da lane fresco) — indicador de que a
+ *    sessão candidata pode estar viva mesmo com probe unknown/transitório; o
+ *    caller aplica hold/re-pendência com histerese em vez de create_new.
+ */
+export const POST_DEPLOY_BATCH_SESSION_GUARD_SQL = `SELECT
+  pv.batch_id AS batch_id,
+  db.expected_commit AS expected_commit,
+  COALESCE(NULLIF(pv.monitor_session_key, ''), NULLIF(pv.session_key_expected, '')) AS session_key,
+  pv.status AS status,
+  (pv.verdict_json IS NOT NULL) AS has_verdict,
+  pv.updated_at AS updated_at,
+  EXISTS (
+    SELECT 1 FROM motor_active_executions mae
+     WHERE mae.phase = 'postdeploy_monitor'
+       AND mae.expires_at > NOW()
+       AND mae.execution_id <> ?
+       AND LEFT(mae.execution_id, CHAR_LENGTH(pv.batch_id) + 12) = CONCAT('postdeploy-', pv.batch_id, '-')
+  ) AS live_owner,
+  (pv.heartbeat_at IS NOT NULL AND pv.heartbeat_at > DATE_SUB(NOW(), INTERVAL ? SECOND)) AS heartbeat_fresh
+FROM motor_postdeploy_verifications pv
+INNER JOIN deploy_batches db ON db.batch_id = pv.batch_id
+WHERE db.expected_commit = ?
+  AND COALESCE(NULLIF(pv.monitor_session_key, ''), NULLIF(pv.session_key_expected, '')) IS NOT NULL
+  AND (
+    -- Batch corrente: só entra com HEARTBEAT FRESCO da lane (indicador canônico
+    -- de vida — critério 2), sem veredito (lote com veredito fechou rodada: o
+    -- retry legítimo reexecuta — contrato do resgate órfão (h)/(d)) e SEM ser a
+    -- intenção da EXECUÇÃO ATUAL (claim_execution_id <> ?): quem escreveu o
+    -- heartbeat pode ser a própria rodada em curso — auto-candidatar-se travaria
+    -- a execução (rejeição no CAS de (d)). Dono vivo de OUTRA execução é o caso
+    -- do incidente: lane viva (heartbeat 14:08:47Z) + key persistida irmã.
+    (pv.batch_id = ? AND pv.verdict_json IS NULL
+       AND pv.heartbeat_at IS NOT NULL AND pv.heartbeat_at > DATE_SUB(NOW(), INTERVAL ? SECOND)
+       AND (pv.claim_execution_id IS NULL OR pv.claim_execution_id <> ?))
+    OR (pv.batch_id <> ? AND (pv.intent_lease_expires_at IS NULL OR pv.intent_lease_expires_at < NOW()))
+  )
+ORDER BY (pv.batch_id = ?) DESC, pv.updated_at DESC, pv.batch_id DESC`
+
+export interface FindPostDeployBatchOrCommitSessionsInput {
+  pool: PostDeployCommitSessionQueryExecutor
+  expectedCommit: string
+  /** Batch corrente — entra como candidato prioritário (sem exclusão). */
+  batchId: string
+  /** executionId da missão atual — excluído da contagem de dono vivo (não é dono irmã). */
+  currentExecutionId?: string | null
+  /** Janela de frescor do heartbeat da linha (this.heartbeatStaleSeconds do verifier). */
+  heartbeatStaleSeconds?: number
+  fallbackAgentId?: string | null
+}
+
+export interface PostDeployBatchSessionCandidate extends PostDeployCommitSessionCandidate {
+  /** true quando é a linha do batch corrente. */
+  isCurrentBatch: boolean
+  /** true quando há lease 'postdeploy_monitor' viva de OUTRA execução do lote. */
+  liveOwner: boolean
+  /** true quando `heartbeat_at` da linha está dentro da janela de frescor. */
+  heartbeatFresh: boolean
+}
+
+/**
+ * Lookup da guarda do batch corrente + candidatos históricos do mesmo commit.
+ * Mesma derivação de agentId (R4) e normalização do irmão cross-batch.
+ */
+export async function findPostDeployBatchOrCommitSessions(
+  input: FindPostDeployBatchOrCommitSessionsInput,
+): Promise<PostDeployBatchSessionCandidate[]> {
+  const expectedCommit = String(input.expectedCommit ?? '').trim()
+  const batchId = String(input.batchId ?? '').trim()
+  if (!expectedCommit || !batchId) return []
+  const currentExecutionId = String(input.currentExecutionId ?? '').trim()
+  const heartbeatStaleSeconds = Number.isFinite(input.heartbeatStaleSeconds)
+    && (input.heartbeatStaleSeconds as number) > 0
+    ? Math.ceil(input.heartbeatStaleSeconds as number)
+    : 2 * 900
+
+  const [rawRows] = await input.pool.query(POST_DEPLOY_BATCH_SESSION_GUARD_SQL, [
+    currentExecutionId,
+    heartbeatStaleSeconds,
+    expectedCommit,
+    batchId,
+    heartbeatStaleSeconds,
+    currentExecutionId,
+    batchId,
+    batchId,
+  ])
+  if (!Array.isArray(rawRows)) return []
+
+  const candidates: PostDeployBatchSessionCandidate[] = []
+  for (const raw of rawRows as Array<RawLookupRow & { live_owner?: unknown; heartbeat_fresh?: unknown }>) {
+    const candidateBatchId = String(raw.batch_id ?? '').trim()
+    const sessionKey = String(raw.session_key ?? '').trim()
+    if (!candidateBatchId || !sessionKey) continue
+    candidates.push({
+      batchId: candidateBatchId,
+      expectedCommit: String(raw.expected_commit ?? expectedCommit).trim(),
+      sessionKey,
+      agentId: resolveAgentIdFromSessionKey(sessionKey, input.fallbackAgentId),
+      status: String(raw.status ?? '').trim().toLowerCase(),
+      hasVerdict: Boolean(raw.has_verdict),
+      updatedAt: (raw.updated_at as Date | string | null | undefined) ?? null,
+      isCurrentBatch: candidateBatchId === batchId,
+      liveOwner: Boolean(raw.live_owner),
+      heartbeatFresh: Boolean(raw.heartbeat_fresh),
+    })
+  }
+  return candidates
+}
+
+/**
+ * Decisão da guarda com hold anti-duplicação (task-p2-1463 correção):
+ *  - aplica primeiro a matriz canônica (alive→attach, done→redo/retry, dead→
+ *    create_new com morte comprovada);
+ *  - `unknown`/erro transitório com candidata do batch corrente que tem
+ *    INDICADOR DE VIDA — `heartbeat_at` da linha dentro da janela de frescor
+ *    (evidência do incidente: lane viva com heartbeat 14:08:47Z enquanto a
+ *    segunda sessão era criada) — NUNCA vira create_new: produz
+ *    `hold_for_probe_unknown` (re-pendência com histerese; level-triggered, o
+ *    próximo ciclo re-sonda; o `liveOwner` (lease de OUTRA execução) é carried
+ *    no candidato para auditoria, mas não dispara hold sozinho — duas entregas
+ *    concorrentes da mesma mensagem registram leases uma da outra antes do CAS,
+ *    e hold sobre isso travaria as duas). Sem indicador vivo, mantém a matriz
+ *    canônica (create_new com fallbackToCreateNew auditado) — contratos
+ *    r3/r4/pinados preservados.
+ */
+export function decidePostDeployGuardedSessionAction(input: {
+  candidate: PostDeployBatchSessionCandidate | null | undefined
+  probeStatus: PostDeploySessionProbeStatus | null | undefined
+}): PostDeployCommitSessionDecision & { holdUnknownWithLiveOwner: boolean } {
+  const candidate = input.candidate ?? null
+  // Indicador de vida CANÔNICO do hold: `heartbeat_at` da linha dentro da janela
+  // (critério 2 — heartbeat fresco 14:08:47Z no incidente). A lease viva de
+  // OUTRA execução (`liveOwner`) NÃO dispara hold sozinha: duas entregas
+  // concorrentes da MESMA mensagem registram leases uma da outra ANTES do CAS
+  // pending→running, e hold sobre isso mataria as duas (deadlock de fila) — a
+  // serialização correta dessas corridas é o próprio CAS.
+  const liveIndicator = candidate ? candidate.heartbeatFresh : false
+  if (candidate && candidate.isCurrentBatch && liveIndicator && input.probeStatus === 'unknown') {
+    return {
+      action: 'hold_for_probe_unknown',
+      reason: `sonda da sessão ${candidate.sessionKey} (batch ${candidate.batchId}) retornou unknown, mas a lane do lote tem indicador de vida (lease viva=${candidate.liveOwner} heartbeat fresco=${candidate.heartbeatFresh}) — sem prova de morte jamais se cria segunda sessão; hold com histerese`,
+      audit: {
+        candidateBatchId: candidate.batchId,
+        sessionKey: candidate.sessionKey,
+        agentId: candidate.agentId,
+        probeStatus: input.probeStatus,
+        previousStatus: String(candidate.status ?? '').trim().toLowerCase() || null,
+        fallbackToCreateNew: false,
+      },
+      candidate,
+      holdUnknownWithLiveOwner: true,
+    }
+  }
+  return { ...decidePostDeployCommitSessionAction({ candidate, probeStatus: input.probeStatus }), holdUnknownWithLiveOwner: false }
 }
 
 /**
