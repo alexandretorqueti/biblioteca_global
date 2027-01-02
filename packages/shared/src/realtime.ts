@@ -229,6 +229,16 @@ export const helpDeskRealtimeEventSchema = z.discriminatedUnion("type", [
 export const taskExecutionEventSchema = taskExecutionPayloadSchema
 export type TaskExecutionEvent = z.infer<typeof taskExecutionEventSchema>
 
+// Defesa em profundidade do contrato (incidente post-deploy batch deploy-e547d365):
+// o zod `.optional()` puro aceita apenas `undefined`, não `null`. Um emissor que
+// envie `"sourceTaskId": null`/`"subtaskId": null` (tarefas sem external_id /
+// eventos sem subtarefa) faria o ingresso responder HTTP 400. Os campos abaixo
+// aceitam nullish e normalizam para ausentes no resultado parseado — o envelope TS
+// dos clientes nunca carrega null; valores inválidos continuam rejeitados.
+function opcionalToleranteANull<T extends z.ZodTypeAny>(schema: T) {
+  return schema.nullish().transform(v => v ?? undefined)
+}
+
 const taskEventEnvelopeBaseSchema = z.object({
   eventId: z.string().min(1),
   occurredAt: z.string().datetime(),
@@ -236,9 +246,9 @@ const taskEventEnvelopeBaseSchema = z.object({
   organizationId: z.string().optional(),
   projectId: z.number().int().positive(),
   taskId: z.number().int().positive(),
-  sourceTaskId: z.string().optional(),
+  sourceTaskId: opcionalToleranteANull(z.string()),
   sourceProjectSlug: z.string().optional(),
-  subtaskId: z.union([z.number().int().positive(), z.string().min(1)]).optional(),
+  subtaskId: opcionalToleranteANull(z.union([z.number().int().positive(), z.string().min(1)])),
   type: realtimeEventTypeSchema,
   payload: z.record(z.string(), z.unknown()),
 })
