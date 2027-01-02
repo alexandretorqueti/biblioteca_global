@@ -5789,8 +5789,22 @@ export class GerenteAgentesService {
           title: motorTask.title || tarefa.titulo,
           // A descrição persistida em `tarefas.descricao` é a fonte canônica para a aba Resumo.
           descricao: tarefa.descricao ?? null,
-          // O status calculado pelo motor (via fatos operacionais) é a fonte canônica.
-          status: motorTask.status || 'pending',
+          // O status calculado pelo motor (via fatos operacionais) é a fonte
+          // canônica. Lição registrada nesta correção (tarefa "Detecção
+          // automática de Erro", subtarefa 1): **'pending' nunca foi status de
+          // TAREFA** — pertence aos vocabulários legítimos de SUBTAREFA,
+          // deploy_requests/outbox/deliveryStatus e gerações; o vocabulário
+          // canônico de tarefa é DERIVED_TASK_STATUS_VALUES
+          // (motor-v3/src/status/DerivedTaskStatus.ts). A detecção automática
+          // de erro origem nasceu de uma chamada GET .../tarefas-com-status?
+          // status=pending, provavelmente disparada por consumidor que leu o
+          // status vazado do detalhe com este fallback `|| 'pending'`. Fallback
+          // agora 'planned' (mesma canonicidade da listagem); valor inválido ou
+          // ausente vindo do motor também cai em 'planned', para o detalhe NUNCA
+          // devolver task.status fora dos 15 valores canônicos.
+          status: typeof motorTask.status === 'string' && DERIVED_TASK_STATUS_SET.has(motorTask.status)
+            ? motorTask.status
+            : 'planned',
           integrationBranch: `motor/${motorId}/integracao`,
           errorMessage: motorTask.errorMessage ?? undefined,
           blockInfo: motorTask.status === 'blocked' ? (motorTask.ultimoBloqueio ?? null) : null,

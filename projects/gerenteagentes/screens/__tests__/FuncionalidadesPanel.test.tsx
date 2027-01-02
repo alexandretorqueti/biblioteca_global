@@ -376,7 +376,7 @@ describe("FuncionalidadesPanel — vínculo de tarefas existentes (GF3 subtarefa
       if (method === "GET" && path === "/gerenteagentes/funcionalidades") return [funcionalidade]
       if (method === "GET" && path === "/gerenteagentes/funcionalidades/5/tarefas-disponiveis") {
         return [
-          { id: 101, titulo: "Tarefa A", status: "pending", projetoId: 7, funcionalidadeId: null },
+          { id: 101, titulo: "Tarefa A", status: "draft", projetoId: 7, funcionalidadeId: null },
           { id: 102, titulo: "Tarefa B", status: "running", projetoId: 7, funcionalidadeId: 5 },
         ]
       }
@@ -387,14 +387,14 @@ describe("FuncionalidadesPanel — vínculo de tarefas existentes (GF3 subtarefa
     })
     const onTaskLinked = vi.fn()
     const tarefasIniciais = [
-      { id: 101, titulo: "Tarefa A", status: "pending", projetoId: 7, funcionalidadeId: null },
+      { id: 101, titulo: "Tarefa A", status: "draft", projetoId: 7, funcionalidadeId: null },
       { id: 102, titulo: "Tarefa B", status: "running", projetoId: 7, funcionalidadeId: 5 },
       // Concluída/deployada/cancelada: NÃO podem aparecer na lista (critério 1).
       { id: 103, titulo: "Tarefa C", status: "completed", projetoId: 7, funcionalidadeId: null },
       { id: 104, titulo: "Tarefa D", status: "deployed", projetoId: 7, funcionalidadeId: null },
       { id: 105, titulo: "Tarefa E", status: "cancelled", projetoId: 7, funcionalidadeId: null },
       // Outro projeto: não pode aparecer (critério 1 — tarefas DO projeto).
-      { id: 106, titulo: "Tarefa F", status: "pending", projetoId: 99, funcionalidadeId: null },
+      { id: 106, titulo: "Tarefa F", status: "draft", projetoId: 99, funcionalidadeId: null },
     ]
     const { utils } = renderPanel({ request, tasks: tarefasIniciais, onTaskLinked, managedProjectId: 7 })
 
@@ -446,7 +446,7 @@ describe("FuncionalidadesPanel — vínculo de tarefas existentes (GF3 subtarefa
           onTaskLinked={onTaskLinked}
           managedProjectId={7}
           tasks={[
-            { id: 101, titulo: "Tarefa A", status: "pending", projetoId: 7, funcionalidadeId: 5 },
+            { id: 101, titulo: "Tarefa A", status: "draft", projetoId: 7, funcionalidadeId: 5 },
             { id: 102, titulo: "Tarefa B", status: "running", projetoId: 7, funcionalidadeId: 5 },
           ]}
         />
@@ -460,7 +460,7 @@ describe("FuncionalidadesPanel — vínculo de tarefas existentes (GF3 subtarefa
     const request = mockRequest(async (method, path) => {
       if (method === "GET" && path === "/gerenteagentes/funcionalidades") return [funcionalidade]
       if (method === "GET" && path === "/gerenteagentes/funcionalidades/5/tarefas-disponiveis") {
-        return [{ id: 999, titulo: "Tarefa X", status: "pending", projetoId: 7, funcionalidadeId: null }]
+        return [{ id: 999, titulo: "Tarefa X", status: "draft", projetoId: 7, funcionalidadeId: null }]
       }
       if (method === "POST" && path.endsWith("/vincular")) throw new Error("Tarefa não encontrada")
       throw new Error(`rota inesperada: ${method} ${path}`)
@@ -469,7 +469,7 @@ describe("FuncionalidadesPanel — vínculo de tarefas existentes (GF3 subtarefa
     renderPanel({
       request,
       onTaskLinked,
-      tasks: [{ id: 999, titulo: "Tarefa X", status: "pending", projetoId: 7, funcionalidadeId: null }],
+      tasks: [{ id: 999, titulo: "Tarefa X", status: "draft", projetoId: 7, funcionalidadeId: null }],
     })
 
     await screen.findByTestId("funcionalidade-item")
@@ -527,9 +527,9 @@ describe("FuncionalidadesPanel — vínculo de tarefas existentes (GF3 subtarefa
       throw new Error(`rota inesperada: ${method} ${path}`)
     })
     const tarefasIniciais = [
-      { id: 301, titulo: "Tarefa A", status: "pending", projetoId: 7, funcionalidadeId: null },
+      { id: 301, titulo: "Tarefa A", status: "draft", projetoId: 7, funcionalidadeId: null },
       { id: 302, titulo: "Tarefa terminal", status: "deployed", projetoId: 7, funcionalidadeId: null },
-      { id: 303, titulo: "Outro projeto", status: "pending", projetoId: 99, funcionalidadeId: null },
+      { id: 303, titulo: "Outro projeto", status: "draft", projetoId: 99, funcionalidadeId: null },
     ]
     renderPanel({ request, tasks: tarefasIniciais, managedProjectId: 7 })
 
@@ -556,7 +556,7 @@ describe("FuncionalidadesPanel — vínculo de tarefas existentes (GF3 subtarefa
       if (method === "GET" && path === "/gerenteagentes/funcionalidades/5/tarefas-disponiveis") {
         return [
           { id: 401, titulo: "Tarefa já vinculada", status: "running", projetoId: 7, funcionalidadeId: 5 },
-          { id: 402, titulo: "Tarefa nova", status: "pending", projetoId: 7, funcionalidadeId: null },
+          { id: 402, titulo: "Tarefa nova", status: "draft", projetoId: 7, funcionalidadeId: null },
         ]
       }
       if (method === "POST" && path === "/gerenteagentes/funcionalidades/5/tarefas/402/vincular") {
@@ -600,8 +600,8 @@ describe("FuncionalidadesPanel — vínculo de tarefas existentes (GF3 subtarefa
       if (method === "GET" && path === "/gerenteagentes/funcionalidades") return [funcionalidade]
       if (method === "GET" && path === "/gerenteagentes/funcionalidades/5/tarefas-disponiveis") {
         return [
-          { id: 503, titulo: "Nova a vincular", status: "pending", projetoId: 7, funcionalidadeId: null },
-          { id: 504, titulo: "Nova não selecionada", status: "pending", projetoId: 7, funcionalidadeId: null },
+          { id: 503, titulo: "Nova a vincular", status: "draft", projetoId: 7, funcionalidadeId: null },
+          { id: 504, titulo: "Nova não selecionada", status: "draft", projetoId: 7, funcionalidadeId: null },
         ]
       }
       if (method === "POST" && path === "/gerenteagentes/funcionalidades/5/tarefas/503/vincular") {
@@ -675,7 +675,7 @@ describe("FuncionalidadesPanel — vínculo de tarefas existentes (GF3 subtarefa
         // funcionalidadeId=5 (já vinculada); 604 é livre.
         return [
           { id: 601, titulo: "Vinculada não-terminal", status: "running", projetoId: 7, funcionalidadeId: 5 },
-          { id: 604, titulo: "Livre", status: "pending", projetoId: 7, funcionalidadeId: null },
+          { id: 604, titulo: "Livre", status: "draft", projetoId: 7, funcionalidadeId: null },
         ]
       }
       throw new Error(`rota inesperada: ${method} ${path}`)
@@ -778,8 +778,8 @@ describe("FuncionalidadesPanel — materialização macro (task-p2-1363 subtaref
       if (method === "GET" && path === "/gerenteagentes/funcionalidades") return [fMacro, fVazia]
       if (method === "GET" && path === "/gerenteagentes/funcionalidades/10/tarefas-disponiveis") {
         return [
-          { id: 701, titulo: "CRUD de Cliente", status: "pending", projetoId: 7, funcionalidadeId: 10 },
-          { id: 702, titulo: "Relatório fiscal fora do bloco", status: "pending", projetoId: 7, funcionalidadeId: null },
+          { id: 701, titulo: "CRUD de Cliente", status: "draft", projetoId: 7, funcionalidadeId: 10 },
+          { id: 702, titulo: "Relatório fiscal fora do bloco", status: "draft", projetoId: 7, funcionalidadeId: null },
         ]
       }
       throw new Error(`rota inesperada: ${method} ${path}`)
