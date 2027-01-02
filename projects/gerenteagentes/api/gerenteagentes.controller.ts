@@ -1128,10 +1128,15 @@ export class GerenteAgentesController {
     // Retorna o cache do poller (tarefas agrupadas por status)
     const tasks = this.poller.getTasksByStatus();
     const timestamp = this.poller.getLastTimestamp();
+    // task-p2-1422 (subtarefa 2): honestidade da fila aditivamente ao contrato —
+    // campos existentes intactos; snapshot vazio quando o motor não os envia.
+    const orphanRunningSnapshot = this.poller.getOrphanRunningSnapshot?.()
+      ?? { orphanRunningQueue: [], orphanRunningCount: 0, runningStateQueue: [], runningStateCounts: null };
     return {
       tasks,
       timestamp,
       projetoId: projeto.id,
+      ...orphanRunningSnapshot,
     };
   }
 

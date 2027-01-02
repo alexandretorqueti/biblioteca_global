@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from "vitest"
 import { BadRequestException } from "@nestjs/common"
-import { int, mysqlTable, type MySqlTable } from "drizzle-orm/mysql-core"
+import { int, mysqlTable, varchar, type MySqlTable } from "drizzle-orm/mysql-core"
 import type { ConfigService } from "@nestjs/config"
 import type { ProjetoResumo } from "@biblioteca-global/shared"
 import { subtarefas as subtarefasGerente } from "../../../../../../projects/gerenteagentes/schema"
@@ -15,12 +15,21 @@ const tabelaAmbigua = mysqlTable("tabela_ambigua", {
   segundoCampo: int("nome_duplicado"),
 })
 
+// Tabela sem coluna seq E sem ordem, registrada sob um resource alternativo:
+// exercita o caminho em que NENHUM match existe e o 400 genérico precisa
+// permanecer (sem mensagem enganosa apontando seq).
+const tabelaSemSeqNemOrdem = mysqlTable("tabela_sem_seq_nem_ordem", {
+  id: int("id").primaryKey(),
+  titulo: varchar("titulo", { length: 200 }).notNull(),
+})
+
 class FakeRegistry implements SchemaRegistry {
   tabelasDoProjeto(slug: string): Record<string, MySqlTable> | undefined {
     if (slug === "gerenteagentes") {
       return {
         subtarefas: subtarefasGerente,
         ambigua: tabelaAmbigua,
+        "sem-seq": tabelaSemSeqNemOrdem,
       }
     }
     return undefined
@@ -167,6 +176,72 @@ describe("CrudService — alias snake_case em filters e orderBy", () => {
         filters: { nome_duplicado: "1" },
       }),
     ).rejects.toThrow(new BadRequestException("Coluna ambígua: nome_duplicado"))
+
+    expect(factory.chamadas).toBe(0)
+  })
+})
+
+// ============================================================================
+// Alias educativo ordem→seq em subtarefas (task-p1-via-1509/2775):
+// GET /api/gerenteagentes/subtarefas?orderBy=ordem resolve para a coluna seq.
+// ============================================================================
+describe("CrudService — alias ordem→seq em subtarefas", () => {
+  it("aceita orderBy 'ordem' resolvendo para a coluna seq sem erro", async () => {
+    const { factory, orderBySpy } = criarDbFake()
+    const service = criarService(factory)
+
+    const resultado = await service.listar(projetoGerente, "subtarefas", {
+      page: 1,
+      pageSize: 20,
+      filters: {},
+      orderBy: [{ campo: "ordem", direction: "asc" }],
+    })
+
+    expect(resultado.items).toHaveLength(1)
+    expect(orderBySpy).toHaveBeenCalledTimes(1)
+  })
+
+  it("aceita filter por 'ordem' e consulta o banco via seq", async () => {
+    const { factory, whereSpy } = criarDbFake()
+    const service = criarService(factory)
+
+    const resultado = await service.listar(projetoGerente, "subtarefas", {
+      page: 1,
+      pageSize: 20,
+      filters: { ordem: "3" },
+    })
+
+    expect(resultado.total).toBe(1)
+    expect(whereSpy).toHaveBeenCalled()
+  })
+
+  it("orderBy 'ordem:desc' também resolve para seq", async () => {
+    const { factory, orderBySpy } = criarDbFake()
+    const service = criarService(factory)
+
+    const resultado = await service.listar(projetoGerente, "subtarefas", {
+      page: 1,
+      pageSize: 20,
+      filters: {},
+      orderBy: [{ campo: "ordem", direction: "desc" }],
+    })
+
+    expect(resultado.items).toHaveLength(1)
+    expect(orderBySpy).toHaveBeenCalledTimes(1)
+  })
+
+  it("resource sem coluna seq nem ordem mantém 'Coluna desconhecida' sem abrir conexão", async () => {
+    const factory = new FakeFactorySemDb()
+    const service = criarService(factory as unknown as ProjectDbFactory)
+
+    await expect(
+      service.listar(projetoGerente, "sem-seq", {
+        page: 1,
+        pageSize: 20,
+        filters: {},
+        orderBy: [{ campo: "ordem", direction: "asc" }],
+      }),
+    ).rejects.toThrow(new BadRequestException("Coluna desconhecida: ordem"))
 
     expect(factory.chamadas).toBe(0)
   })

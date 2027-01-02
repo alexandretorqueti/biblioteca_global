@@ -106,14 +106,23 @@ function quote(value: string): string {
   return `'${value.replace(/'/g, `'"'"'`)}'`
 }
 
-/** `/tmp/biblioteca-global-amb-<slug>-(up|down).<ext>` — nunca outro caminho. */
+/** `/tmp/biblioteca-global-amb-<slug>-(up|down).<ext>` — nunca outro caminho.
+ * O diretório base pode ser isolado via `MOTOR_AMBIENTE_REMOTE_STATE_DIR`
+ * (default `/tmp`, comportamento de produção inalterado). Existe para os
+ * e2e que rodam o wrapper real: sem isolamento, execuções concorrentes do
+ * MESMO teste (gates pre_deploy paralelos em worktrees distintos) colidem
+ * nos arquivos fixos status/pid/log — o `rm -f` de um start apaga o status
+ * terminal do outro ('absent' → 'erro') ou um success alheio confirma
+ * 'ativo' antes do script próprio rodar (listeners vazios). Incidente
+ * gate 4415 / tarefa 1547 (2027-01-02, 3 suíte simultâneas). */
 export function ambienteRemotePaths(slug: string, action: 'up' | 'down'): {
   statusPath: string
   logPath: string
   pidPath: string
 } {
   if (!SAFE_SLUG_RE.test(slug)) throw new Error(`slug de ambiente inválido: ${slug}`)
-  const base = `/tmp/biblioteca-global-amb-${slug}-${action}`
+  const dir = (process.env.MOTOR_AMBIENTE_REMOTE_STATE_DIR || '/tmp').replace(/\/+$/, '') || '/tmp'
+  const base = `${dir}/biblioteca-global-amb-${slug}-${action}`
   return { statusPath: `${base}.status`, logPath: `${base}.log`, pidPath: `${base}.pid` }
 }
 

@@ -152,3 +152,39 @@ describe("OperationMapCanvas — lista do radar (view Lista) com vocabulário do
     expect(within(lista).getByTestId("operation-map-task-701")).toHaveTextContent("Com progresso")
   })
 })
+
+describe("OperationMapCanvas — honestidade da execução ('Sem dono', ST3 pós-deploy)", () => {
+  const OWNERLESS = { state: "ownerless" as const, reason: "Running sem lease nem launcher ativo (subtarefa #9).", subtaskId: 9 }
+
+  it("orb ownerless mostra ampulheta + identificador e nunca pulsa como IA trabalhando", () => {
+    renderCanvas([tarefa(801, "Tarefa sem dono", "running", { runningHonesty: OWNERLESS })], { liveTaskIds: [801] })
+
+    expect(screen.getByTestId("operation-map-task-ownerless-801")).toBeInTheDocument()
+    // O identificador não se perde atrás do estado visível.
+    expect(screen.getByTestId("operation-map-task-801")).toHaveTextContent("#801")
+    // Ownerless não é atividade viva ao vivo — pulso fica desligado mesmo com liveTaskIds.
+    expect(screen.getByTestId("operation-map-task-801")).toHaveAttribute("data-live", "false")
+  })
+
+  it("lista do radar exibe 'Sem dono · <motivo>' no lugar de 'Em execução'", () => {
+    renderCanvas([tarefa(802, "Tarefa sem dono na lista", "running", { runningHonesty: OWNERLESS })])
+
+    fireEvent.click(screen.getByRole("tab", { name: "Lista" }))
+    const item = screen.getByTestId("operation-map-radar-list").querySelector('[data-testid="operation-map-task-802"]') as HTMLElement | null
+    expect(item).not.toBeNull()
+    expect(item!.textContent).toContain("Sem dono")
+    expect(item!.textContent).toContain(OWNERLESS.reason)
+  })
+
+  it("regressão: state='running' (concordante) mantém o comportamento atual inalterado", () => {
+    renderCanvas(
+      [tarefa(803, "Rodando de verdade", "running", { runningHonesty: { state: "running", reason: null } }), tarefa(804, "Rodando sem dado", "running")],
+      { liveTaskIds: ["803"] },
+    )
+
+    // Sem ampulheta ownerless e com pulso vivo preservado para a concordante.
+    expect(screen.queryByTestId("operation-map-task-ownerless-803")).not.toBeInTheDocument()
+    expect(screen.queryByTestId("operation-map-task-ownerless-804")).not.toBeInTheDocument()
+    expect(screen.getByTestId("operation-map-task-803")).toHaveAttribute("data-live", "true")
+  })
+})

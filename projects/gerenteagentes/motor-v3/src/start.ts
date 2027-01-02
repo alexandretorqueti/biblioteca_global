@@ -50,7 +50,7 @@ import { createAnalystModelChainResolver, createAnalystModelChainPairResolver, l
 import { createAnalystProviderModelMismatchAlert } from './analysis/ProviderModelMismatchAlert.js'
 import { ManagedDevelopmentPromptResolver } from './analysis/ManagedDevelopmentPromptResolver.js'
 import { DerivedTaskStatusResolver } from './status/DerivedTaskStatus.js'
-import { buildByStatusPayload, fetchCapacityWaitingTasks, withOrphanRunningQueue } from './status/CapacityWaitVisibility.js'
+import { buildByStatusPayload, buildRunningHonestyForTask, fetchCapacityWaitingTasks, withOrphanRunningQueue } from './status/CapacityWaitVisibility.js'
 import { WorkerActivityService } from './status/WorkerActivity.js'
 import { MySqlCommandPolicyRepository, MySqlOperationLogger } from './commands/index.js'
 import { DevelopmentExecutionConsumer, DevelopmentSessionRecoveryReconciler, GitVerificationIntegrator, GitWorktreePreparer, MySqlDevelopmentExecutionRepository, OrphanCapacityQueueReconciler, OrphanWorkWakeReconciler, SubtaskExecutionConsumer, SubtaskTerminalFailureBlocker, SubtaskVerificationConsumer, TaskExecutionReconciler, WorkerConsoleAdapter, validateStandaloneRepoMappings, registerAgentSession } from './execution/index.js'
@@ -2007,6 +2007,8 @@ async function start() {
             canonicalRefs.push(String(tarefa.external_id))
           }
           const execution = scheduler?.getActiveExecutions().find(e => canonicalRefs.includes(e.taskId))
+          // task-p2-1422 (subtarefa 1): execuções ativas reusadas pelo runningHonesty aditivo abaixo.
+          const activeExecutions = scheduler?.getActiveExecutions() ?? []
           // Ponto canônico (critério principal): resolver recebe o ID NUMÉRICO da linha, não a string crua.
           // Com external_id real o SQL do resolver casa CAST(t.id AS CHAR) = ? do mesmo jeito; sem
           // external_id para de depender do prefixo sintético `task-` que a UI monta.
@@ -2040,12 +2042,18 @@ async function start() {
             }
             : null
 
+          // task-p2-1422 (subtarefa 1): honestidade da fila por tarefa — campo ADITIVO.
+          // Quem deriva `status` continua sendo o resolver; aqui só se expõe a pior
+          // classificação tri-estado entre as subtarefas running da tarefa (ou null).
+          const runningHonesty = await buildRunningHonestyForTask(pool, activeExecutions, canonicalRefs)
+
           res.writeHead(200, { 'Content-Type': 'application/json' })
           res.end(JSON.stringify({
             exists: true,
             ...tarefa,
             status,
             capacityWait,
+            runningHonesty,
             queueStatus: execution ? 'processing' : 'queued',
             subtasks: subtasksRows || [],
             recoveryEligibility: null, // O motor-v3 não tem dados de recuperação ainda

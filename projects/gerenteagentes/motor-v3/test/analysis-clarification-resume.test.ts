@@ -140,6 +140,13 @@ function setup(opts: {
   return { coordinator, repository, runner, store, eventos, taskEvents }
 }
 
+/**
+ * Comando de resposta à clarificação. Carrega sempre um executionId próprio,
+ * então exercita o caminho pós-postdeploy-30836170 em que a fábrica padrão do
+ * coordinator honra message.executionId; mensagens legadas SEM esse campo caem
+ * no formato histórico exec-analyze-<taskId>-<messageId>-attempt-<n>
+ * (regressão coberta em task-coordinator.test.ts).
+ */
 function clarificationCommand(chatMessageId = 42): QueueMessage {
   return createQueueMessage({
     type: 'TASK_RESUME_REQUESTED', taskId: 'task-1', executionId: 'clarification-source',
@@ -157,9 +164,11 @@ describe('TaskCoordinator — retomada incremental após clarificação', () => 
     await coordinator.handle(clarificationCommand(42))
 
     expect(runner.start).not.toHaveBeenCalled()
+    // postdeploy-30836170 (plano-review-3/2651, subtarefa 1): a fábrica padrão
+    // honra message.executionId; o comando de clarificação carrega seu próprio.
     expect(runner.resumeClarification).toHaveBeenCalledWith(
       expect.objectContaining({ taskId: 'task-1', status: 'awaiting_clarification' }),
-      expect.stringContaining('exec-analyze-task-1-'),
+      'clarification-source',
       expect.objectContaining({
         roundNumber: 1,
         sessionKey: SESSION.sessionKey,
@@ -272,7 +281,9 @@ describe('TaskCoordinator — retomada incremental após clarificação', () => 
     expect(before.runner.start).toHaveBeenCalled()
     const checkpoint = store.records.find(record => record.roundNumber === 1)
     expect(checkpoint?.status).toBe('awaiting_response')
-    expect(checkpoint?.analysisExecutionId).toContain('exec-analyze-task-1-')
+    // postdeploy-30836170: com executionId na mensagem ('source-1'), o checkpoint
+    // vincula-se a ele — não ao formato derivado legado.
+    expect(checkpoint?.analysisExecutionId).toBe('source-1')
 
     // --- restart do Motor: novas instâncias de coordenador/runner, mesmo banco (store) ---
     store.answers.set(99, 'Resposta pós-restart')
@@ -282,7 +293,8 @@ describe('TaskCoordinator — retomada incremental após clarificação', () => 
     expect(after.runner.start).not.toHaveBeenCalled()
     expect(after.runner.resumeClarification).toHaveBeenCalledWith(
       expect.objectContaining({ taskId: 'task-1' }),
-      expect.stringContaining('exec-analyze-task-1-'),
+      // postdeploy-30836170: retomada usa o executionId da mensagem de resposta.
+      'clarification-source',
       expect.objectContaining({ checkpointId: checkpoint!.id, runtimeSessionId: SESSION.runtimeSessionId, answer: { chatMessageId: 99, texto: 'Resposta pós-restart' } }),
     )
     const resumeExecutionId = vi.mocked(after.runner.resumeClarification).mock.calls[0][1]
