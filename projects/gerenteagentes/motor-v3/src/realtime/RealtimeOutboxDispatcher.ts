@@ -31,6 +31,8 @@ interface OutboxRow extends RowDataPacket {
   attempts: number | string
   /** Epoch ms da próxima tentativa permitida; NULL/ausente = sem restrição. CAST SIGNED pode virar string no mysql2. */
   next_attempt_ms?: number | string | null
+  /** postdeploy-3ad93856-1436/2819: seq do antecessor 'dead' mais próximo (buraco terminal já destravado); NULL quando não há. Usado só para log de bypass. */
+  dead_anteccessor_seq?: number | string | null
   created_at: Date | string
 }
 
@@ -246,30 +248,31 @@ export class RealtimeOutboxDispatcher {
       // como obsoletas as linhas pendentes cujo destino já foi superado pela fonte
       // canônica, liberando o backlog antes de decidir quem publica neste ciclo.
       await this.supersederPorStatusCorrente()
-      // task-p2-1359 (subtarefa 2) + task-p2-1359/2630: janela de desordem limitada
-      // por tarefa. O gate estrito anterior bloqueava qualquer sucessor enquanto
-      // houvesse uma linha anterior não-'published'. Agora um antecessor só bloqueia se:
-      //   - estiver dentro da própria janela de N sequências; OU
-      //   - for 'pending' em QUALQUER distância (buraco real que ainda pode ser entregue);
-      //   - for 'dead' DENTRO da janela (política do teto 2629 preservada: dead nunca
-      //     volta a publicar, mas na janela ele ainda conta como ordem parcial); OU
+      // task-p2-1359 (subtarefa 2) + 2630 + postdeploy-3ad93856-1436/2819: janela de
+      // desordem limitada por tarefa. O gate estrito anterior bloqueava qualquer
+      // sucessor enquanto houvesse uma linha anterior não-'published'. Agora um
+      // antecessor só bloqueia se:
+      //   - estiver dentro da própria janela de N sequências (apenas não-terminais); OU
+      //   - for 'pending' em QUALQUER distância (buraco real que ainda pode ser entregue); OU
       //   - for 'failed' DENTRO do seu backoff atual (pode voltar em breve).
-      // Antecessores 'dead'/'failed' além da janela são pulados — o salto é registrado
-      // em log estruturado (um por ciclo/tarefa).
-      //
-      // Correção task-p2-1359/2630: antes, `earlier.delivery_status IN ('pending','dead')`
-      // tornava QUALQUER antecessor 'dead' bloqueador a qualquer distância. Como linhas
-      // 'dead' nunca mais são selecionadas nem resolvidas pelo dispatcher, toda linha que
-      // atingia maxLineAttempts criava deadlock head-of-line permanente para todos os
-      // eventos subsequentes da tarefa (evidência: tarefa 1409 id=199067 dead em seq 1
-      // travando seq 2..24; 759/760 pendings do projeto 640). Agora 'dead' bloqueia apenas
-      // dentro da janela de desordem N; fora dela não bloqueia mais.
+      // Evolução da política de 'dead': 2630 tirou o bloqueio a qualquer distância mas
+      // ainda o mantinha DENTRO da janela N — como 'dead' nunca é resolvida, isso
+      // preservava um head-of-line permanente para a cauda próxima (persistência do
+      // achado 3ad93856-1436). postdeploy-3ad93856-1436/2819: 'dead' é buraco TERMINAL
+      // e NUNCA mais bloqueia, em nenhuma distância (nem na janela N); esgotada no teto
+      // de tentativas ela sai da seleção para sempre. O bypass é registrado por
+      // linha/ciclo como `realtime_outbox_dead_bypass`. Antecessores 'failed' além do
+      // backoff E da janela são pulados — o salto segue registrado em log estruturado
+      // (`realtime_outbox_janela_desordem_salto`, um por ciclo/tarefa).
       const agoraMs = this.now()
       try {
         [rows] = await this.pool.query<OutboxRow[]>(
           `SELECT o.event_id, o.task_id, o.source_task_id, o.project_id, o.subtask_id, o.type,
                   o.previous_status, o.status, o.payload, o.per_task_seq, o.attempts,
-                  CAST(UNIX_TIMESTAMP(o.next_attempt_at) * 1000 AS SIGNED) AS next_attempt_ms, o.created_at
+                  CAST(UNIX_TIMESTAMP(o.next_attempt_at) * 1000 AS SIGNED) AS next_attempt_ms, o.created_at,
+                  (SELECT MAX(dead.per_task_seq) FROM realtime_event_outbox dead
+                    WHERE dead.task_id = o.task_id AND dead.delivery_status = 'dead'
+                      AND dead.per_task_seq < o.per_task_seq) AS dead_anteccessor_seq
              FROM realtime_event_outbox o
             WHERE o.delivery_status IN ('pending', 'failed')
               AND (o.next_attempt_at IS NULL OR o.next_attempt_at <= NOW())
@@ -277,17 +280,17 @@ export class RealtimeOutboxDispatcher {
                 SELECT 1 FROM realtime_event_outbox earlier
                  WHERE earlier.task_id = o.task_id
                    AND earlier.per_task_seq < o.per_task_seq
-                   AND earlier.delivery_status NOT IN ('published', 'superseded')
+                   -- postdeploy-3ad93856-1436/2819: 'dead' fora das candidatas a bloqueadora — buraco terminal não segura sucessor em nenhuma condição (nem na janela N).
+                   AND earlier.delivery_status NOT IN ('published', 'superseded', 'dead')
                    AND (
                      earlier.per_task_seq > CAST(o.per_task_seq AS SIGNED) - ?
-                     OR earlier.delivery_status IN ('pending')
-                     OR (earlier.delivery_status IN ('dead') AND earlier.per_task_seq > CAST(o.per_task_seq AS SIGNED) - ?)
+                     OR earlier.delivery_status = 'pending'
                      OR (earlier.delivery_status IN ('failed') AND earlier.next_attempt_at > NOW())
                    )
               ))
             ORDER BY o.task_id ASC, o.per_task_seq ASC
             LIMIT 100`,
-          [this.disorderWindowN, this.disorderWindowN],
+          [this.disorderWindowN],
         )
       } catch (error) {
         // O requeue em memória permanece intacto para o próximo ciclo.
@@ -295,8 +298,9 @@ export class RealtimeOutboxDispatcher {
       }
 
       const fila = this.tomarFilaDoCiclo(rows)
-      // Registra em log estruturado as linhas destravadas pela janela de desordem.
+      // Registra em log estruturado as linhas destravadas pela janela de desordem e o bypass de buracos terminais ('dead').
       this.registrarSaltosDeJanela(fila)
+      this.registrarBypassesDead(fila)
       let algumaLinhaFalhou = false
       for (let i = 0; i < fila.length; i++) {
         const resultado = await this.publishRow(fila[i]!)
@@ -800,5 +804,22 @@ export class RealtimeOutboxDispatcher {
       this.cacheStatusPublicados.set(taskId, { valor, expiraEmMs: agora + this.statusCacheTtlMs })
     }
     return valor
+  }
+
+  /**
+   * postdeploy-3ad93856-1436/2819 (subtarefa 1): registra o BYPASS de buraco terminal. A subcoluna correlacionada `dead_anteccessor_seq` da SELECT traz, por linha do ciclo, o antecessor 'dead' mais próximo — quando presente, a linha está sendo entregue POR CAUSA do bypass ('dead' nunca bloqueia nem é re-selecionada). Um evento estruturado por linha/ciclo (`taskId`, `perTaskSeqBloqueador`, `linhaDestravada`) — sem spam e sem query extra. Espelha o padrão de `registrarSaltosDeJanela`.
+   */
+  private registrarBypassesDead(fila: OutboxRow[]): void {
+    for (const row of fila) {
+      const seqDead = Number(row.dead_anteccessor_seq ?? NaN)
+      if (!Number.isFinite(seqDead)) continue // sem antecessor dead → nada a reportar
+      console.error(JSON.stringify({
+        event: 'realtime_outbox_dead_bypass',
+        taskId: Number(row.task_id),
+        perTaskSeqBloqueador: seqDead,
+        linhaDestravada: row.event_id,
+        perTaskSeq: Number(row.per_task_seq),
+      }))
+    }
   }
 }

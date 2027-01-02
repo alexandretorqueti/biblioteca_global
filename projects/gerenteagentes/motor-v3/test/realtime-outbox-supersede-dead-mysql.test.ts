@@ -16,14 +16,16 @@
  *       qualquer distância → deadlock head-of-line permanente;
  *   (2) supersede por status corrente nunca foi implementado no dispatcher —
  *       destinos obsoletos ficavam 'pending' para sempre.
- * Correção validada pela subtarefa 1 desta branch: 'dead' só bloqueia DENTRO da
- * janela de desordem N e o sweep supersederPorStatusCorrente() marca como
+ * Correção validada pela subtarefa 1 desta branch (2630) e evoluída pela
+ * postdeploy-3ad93856-1436/2819: 'dead' é buraco TERMINAL e NUNCA bloqueia sucessores
+ * (2630 ainda o mantinha bloqueador DENTRO da janela N — head-of-line persistente para
+ * a cauda próxima); o sweep supersederPorStatusCorrente() marca como
  * 'superseded' toda linha task.status.changed cujo destino difere do estado
  * corrente derivado pela fonte canônica (DerivedTaskStatusResolver sobre tarefas).
  *
  * Contrato provado aqui contra MySQL REAL (DDL fiel via mysql-regression-support,
  * database scratch isolada — nunca projeto_640; falha alto sem MySQL, sem skip):
- *   (a) dead FORA da janela deixa os sucessores serem selecionados/publicados;
+ *   (a) dead (em qualquer distância, inclusive dentro da janela) deixa os sucessores serem selecionados/publicados;
  *   (b) destinos obsoletos viram 'superseded' pelo dispatcher;
  *   (c) a linha do destino corrente é publicada com published_at NÃO-nulo;
  *   (d) contagem final de linhas pending/failed da tarefa = 0;
@@ -209,8 +211,11 @@ describe(`realtime outbox — cenário canônico 1409 (dreno backlog + supersede
     const claimSql = String(sqlCapturado.find(s => s.includes('earlier.per_task_seq > CAST(o.per_task_seq AS SIGNED)')) ?? '')
     expect(claimSql.length).toBeGreaterThan(0) // o SELECT real foi exercitado contra MySQL real.
 
-    // Prova estática determinística (falha se alguém reverter a subtarefa 1): as duas cláusulas corrigidas existem no SQL real.
-    expect(claimSql).toContain("OR (earlier.delivery_status IN ('dead') AND earlier.per_task_seq > CAST(o.per_task_seq AS SIGNED) - ?)") // dead só dentro da janela.
+    // Prova estática determinística (falha se alguém reverter a subtarefa 1): as cláusulas corrigidas existem no SQL real.
+    // postdeploy-3ad93856-1436/2819: 'dead' fora das candidatas a bloqueadora em QUALQUER distância
+    // (a cláusula dead-dentro-da-janela da 2630 foi removida — buraco terminal nunca bloqueia).
+    expect(claimSql).toContain("AND earlier.delivery_status NOT IN ('published', 'superseded', 'dead')")
+    expect(claimSql).not.toContain("earlier.delivery_status IN ('dead')") // cláusula dead-dentro-da-janela removida pela 2819.
     expect(claimSql).not.toContain("IN ('pending', 'dead')") // bloqueador antigo universal removido do NOT EXISTS.
 
     // O supersede por status corrente também existe e é executado pelo ciclo real (UPDATE capturado).
