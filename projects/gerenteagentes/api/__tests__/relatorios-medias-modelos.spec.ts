@@ -1,10 +1,12 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from "vitest";
 import type { ConfigService } from "@nestjs/config";
+import { BadRequestException } from "@nestjs/common";
 import {
   calcularEstatisticasModelo,
   formatarDuracaoModelo,
 } from "../relatorios-medias-modelos";
+import { GerenteAgentesController } from "../gerenteagentes.controller";
 import { GerenteAgentesService } from "../gerenteagentes.service";
 
 describe("calcularEstatisticasModelo", () => {
@@ -381,5 +383,136 @@ describe("listarMediasModelos — SQL do relatório (regressão tarefa 1182)", (
     expect(resultado.itens[0]?.modelo).toBe("qwen3.8-flash-next");
     expect(resultado.itens[0]?.media).toBeLessThan(24 * 60); // < 1440 min (1 dia)
     expect(resultado.itens[0]?.media).toBeCloseTo((7 * 60 + 5 * 60) / 2);
+  });
+});
+
+describe("listarMediasModelos — filtro de período de/ate (task-p2-1528)", () => {
+  it("de+ate aplicados ao SQL com bordas inclusivas (00:00:00 e 23:59:59)", async () => {
+    const { service, execute } = novoServicoComExecute([]);
+
+    await service.listarMediasModelos({} as never, { de: "2026-12-01", ate: "2026-12-31" });
+
+    expect(execute).toHaveBeenCalledTimes(1);
+    const s = textoDaQuery(execute.mock.calls[0]?.[0]).replace(/\s+/g, " ");
+    // Borda inferior inclusiva no dia `de` e superior cobrindo o dia inteiro de `ate`.
+    expect(s).toMatch(/COALESCE\(\s*st\.finalizada_em\s*,\s*s\.closed_at\s*\)\s*>=\s*'2026-12-01\s+00:00:00'/i);
+    expect(s).toMatch(/COALESCE\(\s*st\.finalizada_em\s*,\s*s\.closed_at\s*\)\s*<=\s*'2026-12-31\s+23:59:59'/i);
+    // Com filtro explícito a janela default de 2 meses NÃO aparece.
+    expect(s).not.toMatch(/DATE_SUB/i);
+    // Invariantes do recorte preservadas (mesmas da regressão tarefa 1182/1920).
+    expect(s.replace(/\s+/g, " ")).toMatch(/FROM\s+subtarefas\s+st\s+JOIN\s+motor_agent_sessions\s+s/i);
+    expect(s).toMatch(/s\.purpose\s*=\s*'development'/i);
+    expect(s).toMatch(/st\.status\s*=\s*'verified'/i);
+  });
+
+  it("apenas de: borda inferior aplicada, sem DATE_SUB e sem borda superior", async () => {
+    const { service, execute } = novoServicoComExecute([]);
+
+    await service.listarMediasModelos({} as never, { de: "2026-11-15" });
+
+    const s = textoDaQuery(execute.mock.calls[0]?.[0]).replace(/\s+/g, " ");
+    expect(s).toMatch(/>=\s*'2026-11-15\s+00:00:00'/i);
+    expect(s).not.toMatch(/<=\s*'/);
+    expect(s).not.toMatch(/DATE_SUB/i);
+  });
+
+  it("apenas ate: borda superior aplicada, sem DATE_SUB e sem borda inferior", async () => {
+    const { service, execute } = novoServicoComExecute([]);
+
+    await service.listarMediasModelos({} as never, { ate: "2026-12-31" });
+
+    const s = textoDaQuery(execute.mock.calls[0]?.[0]).replace(/\s+/g, " ");
+    expect(s).toMatch(/<=\s*'2026-12-31\s+23:59:59'/i);
+    expect(s).not.toMatch(/>=\s*'/);
+    expect(s).not.toMatch(/DATE_SUB/i);
+  });
+
+  it("ausência de parâmetros mantém a janela retrocompatível de 2 meses (NOW() do MySQL)", async () => {
+    // Chamada sem filtros (retrocompatibilidade com consumidores existentes) E
+    // chamada explícita com undefined — ambos devem manter o comportamento atual.
+    for (const filtros of [undefined, {}] as Array<{ de?: string; ate?: string } | undefined>) {
+      // Mock limpo por iteração — a chamada é sempre a última registrada.
+      const { service, execute } = novoServicoComExecute([]);
+
+      if (filtros === undefined) await service.listarMediasModelos({} as never);
+      else await service.listarMediasModelos({} as never, filtros);
+
+      const s = textoDaQuery(execute.mock.calls[0]?.[0]).replace(/\s+/g, " ");
+      expect(s).toMatch(/COALESCE\(\s*st\.finalizada_em\s*,\s*s\.closed_at\s*\)\s*>=\s*DATE_SUB\(\s*NOW\(\)\s*,\s*INTERVAL\s+2\s+MONTH\s*\)/i);
+      // Predicado temporal vive no WHERE (antes do ORDER BY), como nos testes de regressão 1920.
+      const where = /WHERE([\s\S]*?)ORDER\s+BY/i.exec(s);
+      expect(where?.[1]).toBeDefined();
+    }
+  });
+
+  it("data malformada em de ou ate retorna 400 via validarDataParam", async () => {
+    for (const filtro of [{ de: "15/12/2026" }, { de: "2026-13-01" }, { de: "abc" }] as Array<{ de?: string; ate?: string }>) {
+      const { service, execute } = novoServicoComExecute([]);
+      await expect(service.listarMediasModelos({} as never, filtro)).rejects.toBeInstanceOf(BadRequestException);
+      expect(execute).not.toHaveBeenCalled(); // validação antes do banco — nunca consulta com data inválida.
+    }
+    const { service, execute } = novoServicoComExecute([]);
+    await expect(service.listarMediasModelos({} as never, { ate: "2026-99-99" })).rejects.toBeInstanceOf(BadRequestException);
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("de posterior a ate retorna 400 com mensagem de inversão", async () => {
+    const { service, execute } = novoServicoComExecute([]);
+
+    await expect(
+      service.listarMediasModelos({} as never, { de: "2026-12-31", ate: "2026-12-01" }),
+    ).rejects.toMatchObject({ message: "Parâmetros 'de' e 'ate' invertidos: 'de' deve ser anterior a 'ate'." });
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("shape da resposta permanece idêntico com filtro aplicado (itens + mesmos campos)", async () => {
+    const linhas = [
+      { modelo: "gpt-5.6-sol", subtarefaId: 1, sessaoAbertaEm: "2026-12-01T10:00:00Z", sessaoFechadaEm: "2026-12-01T10:05:00Z", duracaoSegundos: null, finalizadaEm: "2026-12-01T10:05:00Z" },
+    ];
+    const { service } = novoServicoComExecute(linhas);
+
+    const resultado = await service.listarMediasModelos({} as never, { de: "2026-12-01", ate: "2026-12-31" });
+
+    // Contrato do front (RelatoriosModelosScreen) intacto — filtro não muda shape nem cálculo.
+    expect(Object.keys(resultado)).toEqual(["itens"]);
+    expect(resultado.itens[0]).toMatchObject({
+      modelo: "openai/gpt-5.6-sol",
+      media: 300,
+      temOutlier: false,
+      maiorDesvio: 0,
+      totalSubtarefas: 1,
+    });
+  });
+});
+
+describe("GerenteAgentesController — GET relatorios/medias-modelos (filtro de período task-p2-1528)", () => {
+  it("delega ao service repassando o projeto corrente e os filtros de/ate", async () => {
+    const listarMediasModelos = vi.fn().mockResolvedValue({ itens: [] });
+    const controller = new GerenteAgentesController(
+      { listarMediasModelos } as never,
+      {} as never,
+      {} as never,
+      {} as never,
+    );
+    const projeto = { id: 640, slug: "gerenteagentes" } as never;
+
+    await controller.listarMediasModelos(projeto, "2026-12-01", "2026-12-31");
+
+    expect(listarMediasModelos).toHaveBeenCalledWith(projeto, { de: "2026-12-01", ate: "2026-12-31" });
+  });
+
+  it("sem query string delega com undefined nos dois parâmetros (retrocompatível)", async () => {
+    const listarMediasModelos = vi.fn().mockResolvedValue({ itens: [] });
+    const controller = new GerenteAgentesController(
+      { listarMediasModelos } as never,
+      {} as never,
+      {} as never,
+      {} as never,
+    );
+    const projeto = { id: 640, slug: "gerenteagentes" } as never;
+
+    await controller.listarMediasModelos(projeto);
+
+    expect(listarMediasModelos).toHaveBeenCalledWith(projeto, { de: undefined, ate: undefined });
   });
 });
