@@ -562,6 +562,9 @@ export class PlanReviewRunner {
       }
     } catch (error) {
       // Falha ANTES da resolução do prompt → promptExecutionId permanece null.
+      // Limpa resíduo de espera persistido por execução anterior que morreu
+      // (restart do processo): fail-open best-effort antes de devolver skipped.
+      await this.clearCapacityWaitQuiet(taskIdNum)
       return this.skipped('configuration', null, asError(error).message, null, null, null, attemptsMade,
         Math.max(0, Math.round(this.now() - startedAtMs)), null)
     }
@@ -571,10 +574,14 @@ export class PlanReviewRunner {
     try {
       chain = await this.loadMonitorChain(input.projectSlug)
     } catch (error) {
+      // Pré-loop: limpa wait residual de execução anterior morta antes de devolver.
+      await this.clearCapacityWaitQuiet(taskIdNum)
       return this.skipped('technical_failure', null, `cadeia MONITOR ilegível: ${asError(error).message}`, null, null, null, attemptsMade,
         Math.max(0, Math.round(this.now() - startedAtMs)), promptExecutionId)
     }
     if (chain.length === 0) {
+      // Pré-loop: limpa wait residual de execução anterior morta antes de devolver.
+      await this.clearCapacityWaitQuiet(taskIdNum)
       return this.skipped('configuration', null, 'Cadeia MONITOR vazia ou integralmente em cooldown', null, null, null, attemptsMade,
         Math.max(0, Math.round(this.now() - startedAtMs)), promptExecutionId)
     }
@@ -628,6 +635,10 @@ export class PlanReviewRunner {
               Math.max(0, Math.round(this.now() - startedAtMs)), promptExecutionId)
           }
           if (waited.kind === 'selected' && waited.model !== '') {
+            // Vaga adquirida: marca que o gate rodou nesta tentativa. A limpeza do
+            // waiter acontece logo antes da sessão revisora (com o lease já em
+            // mãos), eliminando a janela de wait órfão durante os ~10 min do
+            // tryReview — ver comentário no ramo `gateRan` antes de withPlanReviewLease.
             gateRan = true
             sessionModel = waited.model
             sessionProvider = waited.provider
@@ -652,6 +663,16 @@ export class PlanReviewRunner {
         gatedModelsRun.add(sessionModel)
         lastPair = { model: sessionModel, provider: sessionProvider }
         ranAnyModel = true
+
+        // Gate selecionou par para esta tentativa → a espera durável desta fase
+        // deixou de existir. Limpa ANTES de iniciar a sessão (withPlanReviewLease/
+        // tryReview) para não pendurar wait órfão durante toda a execução (~10 min,
+        // com cycles de 60s do OrphanCapacityQueueReconciler tornando a tarefa
+        // elegível a wake prematuro com capacity_wait_retry_at=NULL). Best-effort:
+        // sem wait ativo é no-op por affectedRows=0 (guarda pelo reason_code).
+        if (gateRan) {
+          await this.clearCapacityWaitQuiet(taskIdNum)
+        }
 
         // (e/f) Sessão + parsing + correção, sob lease phase='plan_review'.
         const leaseExecutionId = `plan-review-${input.taskId}-${input.executionId}-a${attemptsMade}`

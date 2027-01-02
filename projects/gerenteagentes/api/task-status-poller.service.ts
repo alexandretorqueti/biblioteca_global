@@ -15,12 +15,57 @@ interface MotorTask {
   projectSlug?: string | null;
 }
 
-/** Resposta de /api/tasks/by-status do motor. */
+/** Entrada honesta da fila (subtarefa running classificada pelo motor). */
+export interface RunningStateEntrySnapshot {
+  taskId: number | string;
+  externalId?: string | null;
+  subtaskId?: number;
+  hasActiveSession?: boolean;
+  hasLiveLease?: boolean;
+  state?: 'running' | 'ownerless' | 'queue_wait';
+  reason?: string | null;
+}
+
+/** Contagens tri-estado das subtarefas running no motor. */
+export interface RunningStateCountsSnapshot {
+  running: number;
+  ownerless: number;
+  queueWait: number;
+}
+
+/** Snapshot do último poll dos campos de honestidade da fila (task-p2-1422/2773).
+ * Vazio quando o motor não os envia (formato legado) — nunca derruba o cache. */
+export interface OrphanRunningSnapshot {
+  orphanRunningQueue: RunningStateEntrySnapshot[];
+  orphanRunningCount: number;
+  runningStateQueue: RunningStateEntrySnapshot[];
+  runningStateCounts: RunningStateCountsSnapshot | null;
+}
+
+const SNAPSHOT_VAZIO = (): OrphanRunningSnapshot => ({
+  orphanRunningQueue: [],
+  orphanRunningCount: 0,
+  runningStateQueue: [],
+  runningStateCounts: { running: 0, ownerless: 0, queueWait: 0 },
+});
+
+/** Resposta de /api/tasks/by-status do motor (contrato REAL v3: `executions`; o poller
+ * normaliza para `tasks`/`count` antes das validações — ver poll()). */
 interface ByStatusResponse {
-  tasks: Record<string, MotorTask[]>;
+  /** Presente no contrato LEGADO; ausente quando o motor v3 envia só `executions`. */
+  tasks?: Record<string, MotorTask[]>;
   timestamp: string;
-  count: number;
+  /** Presente no contrato LEGADO ou após normalização interna pelo poller. */
+  count?: number;
   executions?: Array<MotorTask & { taskId?: string }>;
+  // task-p2-1422 (subtarefa 2): honestidade da fila — opcionais para manter
+  // compatibilidade com respostas legadas que não trazem esses campos.
+  capacityWaitQueue?: unknown[];
+  capacityWaitVisible?: boolean;
+  orphanRunningQueue?: RunningStateEntrySnapshot[];
+  orphanRunningCount?: number;
+  runningStateQueue?: RunningStateEntrySnapshot[];
+  runningStateCounts?: RunningStateCountsSnapshot | null;
 }
 
 // B10 (task-p2-1298/2215): teto do cache de status anteriores do poller.
@@ -59,6 +104,8 @@ export class TaskStatusPollerService {
   private readonly motorHttpUrl: string;
   private lastTimestamp: string | null = null;
   private cache: Record<string, MotorTask[]> = {};
+  // task-p2-1422 (subtarefa 2): snapshot dos campos de honestidade da fila do último poll OK.
+  private orphanRunningSnapshot: OrphanRunningSnapshot = SNAPSHOT_VAZIO();
   private pollInterval: NodeJS.Timeout | null = null;
   private readonly previousStatusByTaskId = new Map<string, string>();
 
@@ -153,6 +200,24 @@ export class TaskStatusPollerService {
       }
 
       const data = JSON.parse(response.body) as ByStatusResponse;
+      // task-p2-1422 (subtarefa 2): captura os campos aditivos de honestidade da
+      // fila ANTES da normalização. Formato legado (sem os campos) mantém o
+      // snapshot anterior intacto — nunca limpa nem lança exceção.
+      if (
+        Array.isArray(data.orphanRunningQueue)
+        && typeof data.orphanRunningCount === 'number'
+        && Array.isArray(data.runningStateQueue)
+      ) {
+        this.orphanRunningSnapshot = {
+          orphanRunningQueue: data.orphanRunningQueue,
+          orphanRunningCount: data.orphanRunningCount,
+          runningStateQueue: data.runningStateQueue,
+          runningStateCounts:
+            data.runningStateCounts != null && typeof data.runningStateCounts === 'object'
+              ? { ...data.runningStateCounts }
+              : null,
+        };
+      }
       // O v3 retorna execuções ativas em lista, enquanto o contrato legado
       // agrupava tarefas por status. Normalize os dois formatos no cache.
       if (Array.isArray(data.executions)) {
@@ -166,6 +231,13 @@ export class TaskStatusPollerService {
         data.tasks = tasks;
         data.count = data.executions.length;
         data.timestamp = data.timestamp || new Date().toISOString();
+      }
+
+      // Guarda defensiva pós-normalização: nem `tasks` legado nem `executions`
+      // produziram um shape utilizável → descarta o poll sem tocar no cache.
+      if (!data.tasks || typeof data.count !== 'number') {
+        this.logger.error(`Polling falhou: resposta sem tasks/count (${response.body.slice(0, 120)})`);
+        return;
       }
 
       if (data.count > 0) {
@@ -225,6 +297,15 @@ export class TaskStatusPollerService {
    */
   getTasksByStatus(): Record<string, MotorTask[]> {
     return this.cache;
+  }
+
+  /**
+   * task-p2-1422 (subtarefa 2): snapshot do último poll dos campos de honestidade
+   * da fila (orphanRunningQueue/orphanRunningCount/runningStateQueue/
+   * runningStateCounts). Vazio quando o motor ainda não enviou esses campos.
+   */
+  getOrphanRunningSnapshot(): OrphanRunningSnapshot {
+    return this.orphanRunningSnapshot;
   }
 
   /**

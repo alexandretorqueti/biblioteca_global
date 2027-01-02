@@ -1618,3 +1618,36 @@ describe("TaskFlowMap — (MONITOR PAUSADO) no quadro Atenção", () => {
     expect(attention).not.toHaveStyle({ borderWidth: "3px" })
   })
 })
+
+describe("TaskFlowMap — honestidade da execução ('Sem dono', ST3 pós-deploy)", () => {
+  const OWNERLESS = { state: "ownerless" as const, reason: "Running sem lease nem launcher ativo (subtarefa #12).", subtaskId: 12 }
+
+  it("ficha ownerless mostra ampulheta 'Sem dono' e sai do contador de IA trabalhando", () => {
+    view([
+      { id: 900, titulo: "Rodando de verdade", status: "running", projetoId: 1 },
+      { id: 901, titulo: "Corrigindo testes", status: "motor_fix", projetoId: 1 },
+      { id: 902, titulo: "Tarefa sem dono", status: "running", projetoId: 1, runningHonesty: OWNERLESS },
+    ])
+
+    // Ampulheta + motivo no lugar do selo de IA para a tarefa sem dono.
+    expect(screen.getByTestId("flow-task-ownerless-902")).toBeInTheDocument()
+    // As duas tarefas com IA real mantêm o selo; a ownerless não conta.
+    expect(screen.getAllByLabelText("IA trabalhando")).toHaveLength(2)
+    expect(within(screen.getByTestId("flow-task-902")).queryByLabelText("IA trabalhando")).not.toBeInTheDocument()
+    // Contador da legenda exclui ownerless e sinaliza à parte.
+    expect(screen.getByTestId("flow-ai-activity")).toHaveTextContent("IA trabalhando (2)")
+    expect(screen.getByTestId("flow-ai-activity")).toHaveTextContent("1 sem dono")
+  })
+
+  it("regressão: state='running' ou ausente mantém contagem e selos como hoje", () => {
+    view([
+      { id: 910, titulo: "Rodando concordante", status: "running", projetoId: 1, runningHonesty: { state: "running", reason: null } },
+      { id: 911, titulo: "Corrigindo testes", status: "motor_fix", projetoId: 1 },
+    ])
+
+    expect(screen.queryAllByLabelText("Sem dono")).toHaveLength(0)
+    expect(screen.getAllByLabelText("IA trabalhando")).toHaveLength(2)
+    expect(screen.getByTestId("flow-ai-activity")).toHaveTextContent("IA trabalhando (2)")
+    expect(screen.getByTestId("flow-ai-activity")).not.toHaveTextContent("sem dono")
+  })
+})

@@ -75,6 +75,8 @@
 9. [Calibração de Modelos (V8)](#9-calibração-de-modelos-v8)
 10. [Verificações Pós-Deploy](#10-verificações-pós-deploy--motor-v3-detalhe-com-tarefas-corretivas)
 11. [Calibração da Revisão de Plano](#11-calibração-da-revisão-de-plano)
+    - Anexo: [CRUD genérico — nomes de filtros e `orderBy`](#crud-genérico--nomes-de-filtros-e-orderby-crudservicecolunadatabela)
+    - §12: [Tarefas com Status Derivado — via canônica](#12-tarefas-com-status-derivado--via-canônica-get-apiprojeto-tarefas-com-status)
 
 ---
 
@@ -1492,7 +1494,114 @@ formatos, nesta ordem de precedência:
 - **Nome ambíguo:** se mais de uma propriedade do schema mapear para a mesma
   coluna física (`col.name === nome`), retorna `400` com
   `Coluna ambígua: <nome>`.
-- **Caso especial (`tarefas` do motor):** o filtro `status` retorna `400`
-  orientando o uso de `GET /api/:projeto/tarefas-com-status[?status=...]`, pois
-  `status` é derivado pelo motor e não existe como coluna física em `tarefas`.
+- **Caso especial (`tarefas` do motor):** o filtro `status` (e também um
+  `orderBy=status:...`) retorna `400` orientando o uso da via canônica:
+  `GET /api/<slug>/tarefas-com-status[?status=...]`. A mensagem cita o slug do
+  projeto, ex.: ``tarefas não possuem coluna status (status é derivado pelo motor); use GET /api/gerenteagentes/tarefas-com-status[?status=...]``.
+  Isso vale apenas quando o resource resolvido é a tabela `tarefas` do Motor;
+  projetos cujo resource possua uma coluna `status` genuína não mudam de
+  comportamento. Detalhes da rota canônica na seção §12 abaixo.
+
+---
+
+## 12. Tarefas com Status Derivado — via canônica (`GET /api/:projeto/tarefas-com-status`)
+
+A tabela física `tarefas` do Motor **não possui coluna `status`**: o estado de
+uma tarefa é sempre **derivado dos fatos operacionais** (análise iniciada,
+clarification pendente, interação aguardada, bloqueios ativos, deploy etc.)
+pelo módulo `motor-v3/src/status/DerivedTaskStatus.ts`. Consequências de contrato:
+
+- O CRUD genérico (`GET /api/:projeto/tarefas`) rejeita `?status=` e
+  `orderBy=status:` com `400`, orientando exatamente esta rota (ver anexo
+  «CRUD genérico — nomes de filtros e `orderBy» logo acima).
+- Qualquer tentativa de gravar status em tarefas cai no mesmo princípio: o
+  PATCH de status existe como rota mas o service responde `BadRequest`
+  («status é derivado dos fatos operacionais»). Para mudar o estado, muda-se os
+  fatos; para ler o estado, usa-se a rota derivada abaixo.
+
+### Rota
+
+```
+GET /api/:projeto/tarefas-com-status[?projetoId=<id>][&status=<valor>]
+```
+
+| Query param | Tipo | Descrição |
+|---|---|---|
+| `projetoId` | number (opcional) | Filtra as tarefas por projeto específico. Quando omitido, retorna as tarefas conforme o escopo padrão do projeto da URL. Convertido via `Number()` no controller — valor não numérico resulta em `NaN` e nenhum filtro adicional é aplicado. |
+| `status` | string (opcional) | Filtra pelo **status derivado** após o cálculo. Valores aceitos: os 15 de `DerivedTaskStatus` listados abaixo. Valor fora do conjunto ⇒ `400 Bad Request`. |
+
+**Roles exigidas:** `admin`, `gerente`, `operador` (`@Roles('admin','gerente','operador')`).
+
+**Ordenação:** as tarefas são retornadas por `createdAt DESC`.
+
+**Paginação:** esta rota **não pagina** — retorna todas as tarefas do escopo;
+filtros que se aplicam depois do mapeamento (ver semântica).
+
+### Semântica do status derivado
+
+O resolver projeta os fatos operacionais persistidos (`analysis_started_at`,
+`clarification_pending_at`, `awaiting_interaction`, bloqueios ativos,
+terminal status, sucesso/falha/cancelamento de deploy etc.) para cada tarefa e
+devolve um dos 15 valores canônicos. Observações:
+
+- O filtro `?status=` é aplicado **em memória, após o mapeamento**: primeiro o
+  service carrega/mapeia as tarefas com seu status derivado, depois descarta as
+  que não casam com o valor pedido.
+- Se o cálculo do status de uma tarefa falhar durante o processamento, o
+  fallback da linha é `'planned'` — a resposta nunca estoura por causa de uma
+  única tarefa.
+- `queueStatus` (fila) **não substitui** este status: eles respondem perguntas
+  diferentes (posição na fila vs. estado operacional derivado).
+
+### Os 15 valores válidos de `DerivedTaskStatus`
+
+Fonte canônica: `motor-v3/src/status/DerivedTaskStatus.ts`
+(`DERIVED_TASK_STATUS_VALUES`). Valores aceitos no query param `?status=`, em
+ordem de declaração:
+
+| # | Valor |
+|---|---|
+| 1 | `draft` |
+| 2 | `planned` |
+| 3 | `analyzing` |
+| 4 | `awaiting_clarification` |
+| 5 | `awaiting_interaction` |
+| 6 | `ready` |
+| 7 | `running` |
+| 8 | `paused` |
+| 9 | `completed` |
+| 10 | `closed` |
+| 11 | `deployed` |
+| 12 | `blocked` |
+| 13 | `motor_fix` |
+| 14 | `failed` |
+| 15 | `cancelled` |
+
+Qualquer outro valor responde **`400 Bad Request`** com a mensagem
+``Status inválido: <valor>. Valores aceitos: draft, planned, analyzing, awaiting_clarification, awaiting_interaction, ready, running, paused, completed, closed, deployed, blocked, motor_fix, failed, cancelled`` —
+ou seja, o erro lista os valores aceitos para autocorreção do chamador.
+
+### Exemplos
+
+Exemplos ilustrativos (slug `gerenteagentes`, id numérico fictício):
+
+```
+GET /api/gerenteagentes/tarefas-com-status?projetoId=<id-do-projeto>&status=running
+Authorization: Bearer <token>
+→ 200 OK — tarefas do projeto 640 cujo status derivado é `running`, por createdAt DESC.
+
+GET /api/gerenteagentes/tarefas-com-status?status=inativa
+→ 400 Bad Request — "Status inválido: inativa. Valores aceitos: draft, planned, ..."
+```
+
+### Fronteira entre as duas vias de leitura de tarefas
+
+| Via | Papel quando há dúvida sobre status |
+|---|---|
+| `GET /api/:projeto/tarefas?status=...` (CRUD genérico) | **Não é a via de status.** Responde `400` com orientação explícita apontando para `tarefas-com-status`. Mantém-se apenas para CRUD/leitura das colunas físicas da tabela. |
+| `GET /api/:projeto/tarefas-com-status[?status=...]` | **Via canônica** de listagem/filtragem por estado operacional derivado. É onde consumidores devem consultar e filtrar o status de tarefas. |
+
+Regra prática: qualquer chamada que precise do *estado* da tarefa usa
+`tarefas-com-status`; qualquer chamada que precise dos *dados cadastrados*
+da linha usa o CRUD genérico (sem filtro nem ordenação por `status`).
 

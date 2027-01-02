@@ -1537,11 +1537,28 @@ export class DeployConsumer {
    * local da base). HEAD resultante é a própria base: o compose do lote
    * reconhecerá a entrega como já contida (no-op), em vez de bloquear a tarefa
    * com `spawn git ENOENT` a cada restart (classe do bloqueio 5439).
+   * Diretório existente com gitfile quebrado (metadados podados — bloqueio
+   * 5518, classe do 5500) é quarentenado e recriado pelo mesmo caminho.
    */
   private async ensureIntegrationWorktree(repo: string, interim: DeployTaskContext): Promise<void> {
     const path = interim.integrationPath
     const branch = interim.integrationBranch
-    if (existsSync(path)) return
+    if (existsSync(path)) {
+      // Bloqueio 5518 (task 1458, classe do 5500): diretório existente NÃO
+      // garante worktree funcional — quando os metadados `.git/worktrees/<nome>`
+      // são podados (prune no host poda registros com caminhos do container e
+      // vice-versa), o gitfile fica órfão e o checkout defensivo abaixo morre
+      // com "gitfile does not point to a valid repository" →
+      // deploy_preparation_failed em todo retry. Probe de saúde: quebrado →
+      // quarentena por rename (preserva o conteúdo em disco, mesmo padrão do
+      // GitWorktreePreparer.quarantine) e recriação pelo caminho canônico.
+      const healthy = await execFileAsync('git', ['rev-parse', '--git-dir'], { cwd: path, encoding: 'utf8' })
+        .then(() => true, () => false)
+      if (healthy) return
+      const quarantinePath = `${path}.orphan-${Date.now()}`
+      await fsRename(path, quarantinePath)
+      console.warn(`[DeployConsumer] Worktree de integração com gitfile quebrado em ${path} — quarentena em ${quarantinePath} e recriação (bloqueio 5518) — taskId=${interim.taskId}`)
+    }
     await mkdir(dirname(path), { recursive: true }).catch(() => undefined)
     await execFileAsync('git', ['worktree', 'prune'], { cwd: repo, encoding: 'utf8' }).catch(() => undefined)
     const branchExists = await execFileAsync('git', ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], { cwd: repo, encoding: 'utf8' })

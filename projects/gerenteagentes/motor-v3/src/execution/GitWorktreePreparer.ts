@@ -56,6 +56,22 @@ export class StaleIntegrationSeedError extends Error {
   }
 }
 
+/**
+ * Bloqueio 5466 / subtarefa 2605 (2026-12-31): estado do working tree do
+ * worktree de integração medido no fim do `prepareIntegration` (porcelain com
+ * untracked incluído). Fonte única da decisão "baseline limpo" — o consumidor
+ * bloqueia/adia com base neste sinal SEM shell-out próprio (invariante: nunca
+ * rodar `runBaseline`/gravar `test_runs phase='baseline'` sobre working tree
+ * suja carimbando o `baseCommit` limpo como verde — o falso 7469/7469 do
+ * test_run 3798). Detecção falha (git erro) degrada como limpo, idem `isDirty`
+ * histórico: o gate em si falharia alto depois, nunca falso-verde por leitura.
+ */
+export interface IntegrationWorktreeStatus {
+  dirty: boolean
+  /** Linhas do `git status --porcelain` (ex.: `M src/foo.ts`, `?? novo.ts`). */
+  entries: string[]
+}
+
 export interface PreparedWorktree {
   path: string
   branch: string
@@ -65,6 +81,12 @@ export interface PreparedWorktree {
   recoveries?: WorktreeRecovery[]
   artifactSalvage?: WorktreeArtifactSalvage[]
   lineage?: LineageSyncReport
+  /**
+   * Bloqueio 5466/s2605: preenchido apenas por `prepareIntegration` — o
+   * consumidor usa para o invariante de baseline limpo antes de qualquer
+   * `runBaseline` ou preparação de ambiente na integração.
+   */
+  integrationDirty?: IntegrationWorktreeStatus
   /**
    * GF6: ref de linhagem efetivamente usada (feat/<slug>) quando a tarefa
    * pertence a uma funcionalidade; ausente quando a base não é linhagem feat.
@@ -305,7 +327,30 @@ export class GitWorktreePreparer {
       })
       : undefined
     const prepared = await this.prepareNamedWorktree(repoPath, input.baseBranch, branch, path, input.taskId)
-    return { path, branch, baseCommit: prepared.commit, integrationPath: path, integrationBranch: branch, recoveries: prepared.recoveries, artifactSalvage: prepared.artifactSalvage, lineage, lineageRef }
+    // Bloqueio 5466/s2605: sinal de sujeira EXPOSTO no resultado (fonte única).
+    // O sync de linhagem só detecta `integration_worktree_dirty` quando havia
+    // base nova para mesclar; o invariante de baseline limpo precisa do estado
+    // em TODO re-preparo (inclusive up_to_date e sem subtaskId), daí a medição
+    // direta aqui — um `git status` barato que substitui qualquer shell-out do
+    // consumidor.
+    const integrationDirty = await this.worktreeDirtyStatus(path)
+    return { path, branch, baseCommit: prepared.commit, integrationPath: path, integrationBranch: branch, recoveries: prepared.recoveries, artifactSalvage: prepared.artifactSalvage, lineage, lineageRef, integrationDirty }
+  }
+
+  /**
+   * Estado do working tree de um worktree (porcelain com untracked incluído).
+   * Pastas ignoradas (.gitignore — ex.: node_modules) NÃO contam como sujeira:
+   * exatamente o escopo que `persistBaselineCorrection` commita (`git add -A`).
+   * Falha de leitura degrada como limpo (paridade com `isDirty` histórico).
+   */
+  async worktreeDirtyStatus(worktreePath: string): Promise<IntegrationWorktreeStatus> {
+    try {
+      const { stdout } = await execFileAsync('git', ['status', '--porcelain', '--untracked-files=all'], { cwd: worktreePath, encoding: 'utf8' })
+      const entries = stdout.split('\n').map(line => line.trim()).filter(Boolean)
+      return { dirty: entries.length > 0, entries }
+    } catch {
+      return { dirty: false, entries: [] }
+    }
   }
 
   /**

@@ -136,6 +136,46 @@ describe('TaskUnblockedConsumer', () => {
     expect(resumed!.payload).toMatchObject({ blockReason: 'deploy_failed', action: 'deploy_requeued', dispatched: 1 })
   })
 
+  it('deploy_failed com lote multi-grupo: correlation distinto por grupo evita colisão 1062 no outbox (bloqueio 5533)', async () => {
+    // Cenário real: lote com 2 membros de commits distintos; um membro já
+    // reativado pelo handler (pending), o outro ainda failed. O retryDeploy
+    // reseta o failed e despacha UM pedido por grupo — com o mesmo
+    // correlationId, o 2º INSERT colidia na unique (type,task_id,correlation_id)
+    // e derrubava a transação inteira (task_resume_failed, request preso failed).
+    const env = fakeEnvironment({
+      failedSeed: { repo_path: '/repo/biblioteca-global', base_branch: 'base-desenvolvimento', requested_commit: 'commit-membro-a', batch_id: 'deploy-lote-5533' },
+      pendingGroups: [
+        { repo_path: '/repo/biblioteca-global', base_branch: 'base-desenvolvimento', requested_commit: 'commit-membro-a' },
+        { repo_path: '/repo/biblioteca-global', base_branch: 'base-desenvolvimento', requested_commit: 'commit-membro-b' },
+      ],
+    })
+    const message = unblockedMessage({})
+    await env.consumer.handle(message)
+
+    const dispatches = env.outbox('DEPLOY_BATCH_DISPATCH_REQUESTED')
+    expect(dispatches).toHaveLength(2)
+    const correlations = dispatches.map(d => d.params[6])
+    expect(new Set(correlations).size).toBe(2)
+    for (const d of dispatches) {
+      expect(d.params[7]).toBe(message.messageId) // causationId preserva a origem
+    }
+    const commits = dispatches.map(d => JSON.parse(d.params[5] as string).expectedCommit)
+    expect(commits).toEqual(['commit-membro-a', 'commit-membro-b'])
+    expect(env.connection.commit).toHaveBeenCalledOnce()
+    expect(env.connection.rollback).not.toHaveBeenCalled()
+    const resumed = env.events.find(e => e.evento === 'task_resumed_by_monitor')
+    expect(resumed!.payload).toMatchObject({ action: 'deploy_requeued', dispatched: 2 })
+  })
+
+  it('deploy_failed single-grupo: correlationId da origem preservado (compatibilidade)', async () => {
+    const env = fakeEnvironment()
+    const message = unblockedMessage({})
+    await env.consumer.handle(message)
+    const dispatches = env.outbox('DEPLOY_BATCH_DISPATCH_REQUESTED')
+    expect(dispatches).toHaveLength(1)
+    expect(dispatches[0].params[6]).toBe(message.messageId)
+  })
+
   it('pre_deploy_gate_failed e deploy_preparation_failed também retomam o deploy', async () => {
     for (const reason of ['pre_deploy_gate_failed', 'deploy_preparation_failed']) {
       const env = fakeEnvironment()
