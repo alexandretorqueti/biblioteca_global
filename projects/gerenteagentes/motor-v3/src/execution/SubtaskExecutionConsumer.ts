@@ -1774,6 +1774,30 @@ export class SubtaskExecutionConsumer {
     }
     let baseline = await this.runBaseline(execution, execution.subtaskId, integration, source)
     if (baseline.status !== 'passed' && this.isEnvironmentFailure(baseline) && this.environmentPreparer) {
+      // Bloqueio 5466/s2605 (subtarefa 3 — ramo de retomada): o retry de ambiente
+      // do baseline sob demanda re-executava `runBaseline` (e o `prepare` na
+      // integração) sem reavaliar a sujeira — paridade com o retry da lane
+      // normal (subtarefa 2): entre o primeiro baseline e o retry uma sessão
+      // baseline_fix concorrente pode ter sujo o worktree, e o 2º runBaseline
+      // carimbaria `phase='baseline'`/`commit_sha=integration.baseCommit` sobre
+      // arquivos que não estão no commit. Aqui o worker DEV está vivo conduzindo
+      // o gate, então a recusa é pela via do próprio gate (falha não-retryable
+      // com o wait_code), nunca o falso verde.
+      const retryDirty = typeof this.worktrees.worktreeDirtyStatus === 'function'
+        ? await this.worktrees.worktreeDirtyStatus(integration.integrationPath)
+        : await this.integrationDirtyForBaseline(integration)
+      if (retryDirty.dirty) {
+        return {
+          success: false,
+          retryableByDeveloper: false,
+          error: 'baseline_refused_dirty_integration_worktree: o worktree de integração '
+            + `(${integration.integrationPath}) ficou sujo antes do retry de ambiente do baseline sob demanda `
+            + `(${retryDirty.entries.slice(0, 8).join(', ') || 'listagem indisponível'}); o 2º runBaseline foi recusado `
+            + `para não gravar test_run verde sobre ${integration.baseCommit} sem as mudanças da working tree. `
+            + 'Ação: aguardar persistBaselineCorrection commitar a correção (sessão baseline_fix ativa) ou '
+            + 'commitar/descartar a sujeira na integração, depois reexecutar.',
+        }
+      }
       await this.environmentPreparer.prepare(integration.integrationPath)
       baseline = await this.runBaseline(execution, execution.subtaskId, integration, source)
     }
