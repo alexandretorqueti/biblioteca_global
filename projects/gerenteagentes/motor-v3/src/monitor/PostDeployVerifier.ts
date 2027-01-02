@@ -1041,6 +1041,60 @@ export function yieldCorrelationAnchor(batchId: string): string {
 }
 
 /**
+ * Prefixos dos execution_id das reemissões de reagendamento pós-deploy
+ * (handoff — subtarefa 1; wallExtend/retry técnico — subtarefa 2). Exportados
+ * para os testes localizarem as linhas no outbox sem duplicar o literal.
+ */
+export const POSTDEPLOY_HANDOFF_PREFIX = 'postdeploy-handoff-'
+export const POSTDEPLOY_WALL_EXTEND_PREFIX = 'postdeploy-wall-extend-'
+
+/**
+ * Âncora PRÓPRIA da fase de handoff (sessão transferida ao reconciliador):
+ * estável por batch, distinta da âncora de yield e NUNCA derivada da
+ * correlação da mensagem consumida. A cauda determinística (`-h${waitAtMs}`)
+ * é anexada pelo caller — cycles equivalentes do mesmo batch convergem na MESMA
+ * chave lógica `(type, task_id, correlation_id)` e a linha é REARMADA em vez de
+ * acumular spam (tarefa postdeploy-75184de0, subtarefa 1).
+ */
+export function postDeployHandoffCorrelationAnchor(batchId: string): string {
+  return `postdeploy-handoff-${createHash('sha1').update(`handoff:${batchId}`).digest('hex').slice(0, LANE_FULL_ID_TOKEN_CHARS)}-`
+}
+
+/**
+ * Âncora PRÓPRIA da fase de retry técnico (parede física dentro do maxRetries e
+ * INCONCLUSIVO re-agendado) — estável por batch+retryCount, NUNCA derivada da
+ * correlação da mensagem consumida. A cauda determinística `-r${retryCount}` é
+ * anexada pelo caller.
+ *
+ * Por que existe (tarefa postdeploy-de7810db-1464-high, subtarefa 2 — classe
+ * 'gate corrigido num ponto, irmãos esquecidos'): os caminhos de retry/re-
+ * agendamento gravavam a linha com `correlationId = message.correlationId ??
+ * message.messageId` — a MESMA tupla lógica `(type='DEPLOY_BATCH_SUCCEEDED',
+ * task_id, correlation_id)` da linha original já publicada no outbox. No MySQL
+ * real essa inserção colidia com `motor_outbox_logical_key_unique` e virava
+ * no-op silencioso (`ON DUPLICATE KEY UPDATE message_id = message_id`),
+ * descartando o reagendamento — exatamente a classe corrigida na subtarefa 1
+ * para o handoff. Com âncora própria por batch+fase o UNIQUE deixa de ser um
+ * descarte: cada tupla nova é um ciclo novo; ciclos equivalentes do mesmo par
+ * (batch,retryCount) convergem na mesma chave e o rearm acontece via upsert.
+ */
+export function postDeployRetryCorrelationAnchor(batchId: string): string {
+  return `postdeploy-retry-${createHash('sha1').update(`retry:${batchId}`).digest('hex').slice(0, LANE_FULL_ID_TOKEN_CHARS)}-`
+}
+
+/**
+ * Âncora PRÓPRIA da fase de extensão de parede (wallExtend) — estável por
+ * batch, NUNCA derivada da correlação da mensagem consumida. A cauda
+ * determinística `-e${nivel}` é anexada pelo caller (mesma classe corrigida na
+ * subtarefa 2 para retry/handoff: a tupla da mensagem original já publicada no
+ * outbox colidia com motor_outbox_logical_key_unique e o INSERT virava no-op que
+ * descartava o reagendamento).
+ */
+export function postDeployWallExtendCorrelationAnchor(batchId: string): string {
+  return `postdeploy-wall-extend-${createHash('sha1').update(`wall-extend:${batchId}`).digest('hex').slice(0, LANE_FULL_ID_TOKEN_CHARS)}-`
+}
+
+/**
  * Resultado de UMA passada do yield por reativação do pipeline (tarefa
  * task-p2-1385, subtarefa 4) — contadores apenas; nenhuma decisão nova sai daqui.
  */
@@ -1729,6 +1783,69 @@ export class PostDeployVerifier {
     )
   }
 
+  /**
+   * Grava ou REARMA a linha única de reagendamento pós-handoff no motor_outbox
+   * (tarefa postdeploy-75184de0, subtarefa 1 — correção do no-op silencioso).
+   *
+   * Contexto: o fluxo histórico gravava a mensagem de handoff com
+   * `correlationId = message.correlationId ?? message.messageId` — a MESMA
+   * tupla lógica `(type='DEPLOY_BATCH_SUCCEEDED', task_id, correlation_id)` da
+   * linha original já publicada. No MySQL real essa inserção colidia com
+   * `motor_outbox_logical_key_unique` e virava no-op (`ON DUPLICATE KEY UPDATE
+   * message_id = message_id`), descartando o reagendamento; além disso a linha
+   * nascia madura (`NOW()`) sem delay futuro.
+   *
+   * Correção: chave PRÓPRIA por batch+fase (âncora exportada + cauda
+   * determinística `-h<waitAtMs>` anexada pelo caller) e timestamp FUTURO via
+   * `DATE_ADD(NOW(), INTERVAL ? SECOND)` — o OutboxPublisher só publica linhas
+   * maduras, então o delay é garantido pela coluna mesmo em rearm.
+   *
+   * Anti-spam/idempotência (mesmo padrão de `upsertLaneFullDeferral`,
+   * espelhado de `DeployRepository.requeueForDeployRetry`): ciclos equivalentes
+   * do handoff convergem na mesma chave lógica ⇒ REARME da linha existente
+   * (status 'pending', attempt zerado, published_at NULL, defer_count+1,
+   * identidade fresca por ciclo em message_id/execution_id/payload/causation).
+   * O dedupe final remove pendências ANTIGAS da MESMA âncora de handoff deste
+   * batch que não são a linha recém-rearmada — nunca toca na linha original
+   * publicada nem em outras fases/batches/filas.
+   */
+  private async upsertHandoffReschedule(
+    deferred: QueueMessage,
+    delaySec: number,
+  ): Promise<void> {
+    await (this.pool as Pool).query(
+      `INSERT INTO motor_outbox
+         (message_id, type, destination_queue, task_id, execution_id, payload_json, timestamp,
+          correlation_id, causation_id, status, attempt, defer_count)
+       VALUES (?, ?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL ? SECOND), ?, ?, 'pending', 0, ?) AS handoff_row
+       ON DUPLICATE KEY UPDATE
+         message_id = handoff_row.message_id,
+         execution_id = handoff_row.execution_id,
+         payload_json = handoff_row.payload_json,
+         timestamp = DATE_ADD(NOW(), INTERVAL ? SECOND),
+         causation_id = handoff_row.causation_id,
+         status = 'pending',
+         attempt = 0,
+         published_at = NULL,
+         defer_count = motor_outbox.defer_count + 1,
+         updated_at = NOW()`,
+      [deferred.messageId, deferred.type, this.queueName, deferred.taskId, deferred.executionId,
+        JSON.stringify(deferred.payload), delaySec, deferred.correlationId ?? null, deferred.causationId ?? null,
+        0, delaySec],
+    )
+    // Dedupe restrito à âncora de HANDOFF deste batch: nunca toca na linha
+    // original publicada (tupla da mensagem consumida), em outras fases/âncoras,
+    // batches ou filas.
+    await (this.pool as Pool).query(
+      `DELETE FROM motor_outbox
+        WHERE type = ? AND task_id = ? AND destination_queue = ?
+          AND status = 'pending'
+          AND correlation_id LIKE ? AND correlation_id <> ?`,
+      [deferred.type, deferred.taskId, this.queueName, `${POSTDEPLOY_HANDOFF_PREFIX}%`, deferred.correlationId ?? ''],
+    )
+  }
+
+  /** Prefixo do execution_id das reemissões de retry técnico pós-deploy. */
   async handle(message: QueueMessage): Promise<void> {
     if (message.type !== 'DEPLOY_BATCH_SUCCEEDED') return
     const batchId = String(message.payload?.batchId ?? '')
@@ -2182,11 +2299,22 @@ export class PostDeployVerifier {
                   signature: wallSignature,
                   result: { batchId, budgetExtends: budgetExtends + 1, maxWallExtends: this.wallExtendsMax, retryCountConsumed: false, sessionKey: preservedKey, agentId, origem: 'r3_retry_probe' },
                 })
+                // Chave lógica PRÓPRIA da fase wallExtend (subtarefa 2 — classe
+                // postdeploy-de7810db): NUNCA a tupla `(task_id=message.taskId,
+                // correlation_id=message.correlationId ?? messageId)` da mensagem
+                // consumida — essa linha já está publicada no outbox e o INSERT
+                // colidia com motor_outbox_logical_key_unique virando no-op que
+                // descartava o reagendamento (mesma classe do handoff/subtarefa 1).
+                // Âncora determinística por batch + cauda do nível de extensão:
+                // ciclos equivalentes convergem na mesma chave (no-op benigno — é o
+                // MESMO reagendamento); níveis distintos geram chaves distintas; a
+                // tupla original publicada nunca é tocada. Timing preservado ao
+                // histórico (NOW(), sem delay novo — só a mecânica de chave muda).
                 const wallWaitMessage = createQueueMessage({
                   type: 'DEPLOY_BATCH_SUCCEEDED',
                   taskId: String(message.taskId || '').trim() || batchId,
                   executionId: boundedPostdeployId(`postdeploy-wall-extend-${batchId}-${Date.now()}`),
-                  correlationId: message.correlationId ?? message.messageId,
+                  correlationId: `${postDeployWallExtendCorrelationAnchor(batchId)}e${budgetExtends + 1}`,
                   causationId: message.messageId,
                   payload: { batchId, retry: true, wallExtend: true },
                 })
@@ -2699,15 +2827,31 @@ export class PostDeployVerifier {
               AND status = 'running'`,
           [batchId],
         )
+        // Reagendamento pós-handoff (tarefa postdeploy-75184de0, subtarefa 1):
+        // chave lógica PRÓPRIA por batch+fase (âncora exportada + cauda
+        // determinística de ciclo — nunca a correlação da mensagem consumida,
+        // que colidia com `motor_outbox_logical_key_unique` e descartava o
+        // reagendamento como no-op silencioso); timestamp FUTURO gravado pela
+        // própria coluna (`upsertHandoffReschedule` usa DATE_ADD(NOW(), …)),
+        // delay = histerese canônica do yield; deployKind propagado quando a
+        // mensagem original o carrega. Ciclos equivalentes REARMAM a mesma linha.
+        const waitAtMs = Date.now() + this.yieldRequeueDelayMs
+        const handoffPayload: Record<string, unknown> = {
+          batchId,
+          retry: true,
+          sessionHandedOff: true,
+          ...(message.payload?.deployKind !== undefined ? { deployKind: message.payload.deployKind } : {}),
+        }
         const handoffMessage = createQueueMessage({
           type: 'DEPLOY_BATCH_SUCCEEDED',
-          taskId: message.taskId,
-          executionId: boundedPostdeployId(`postdeploy-handoff-${batchId}-${Date.now()}`),
-          correlationId: message.correlationId ?? message.messageId,
+          taskId: String(message.taskId || '').trim() || batchId,
+          executionId: boundedPostdeployId(`${POSTDEPLOY_HANDOFF_PREFIX}${batchId}-h${waitAtMs}`),
+          correlationId: `${postDeployHandoffCorrelationAnchor(batchId)}h${waitAtMs}`,
           causationId: message.messageId,
-          payload: { batchId, retry: true, sessionHandedOff: true },
+          timestamp: new Date(waitAtMs).toISOString(),
+          payload: handoffPayload,
         })
-        await this.insertRetryOutbox(this.pool, handoffMessage)
+        await this.upsertHandoffReschedule(handoffMessage, Math.max(1, Math.round(this.yieldRequeueDelayMs / 1000)))
         return
       }
 
@@ -2777,11 +2921,15 @@ export class PostDeployVerifier {
                 signature,
                 result: { batchId, budgetExtends: budgetExtends + 1, maxWallExtends: this.wallExtendsMax, retryCountConsumed: false, sessionKey: wallProbe?.sessionKey ?? null, agentId: wallProbe?.agentId ?? null },
               })
+              // Chave lógica PRÓPRIA da fase wallExtend (subtarefa 2 — mesma
+              // correção do irmão acima): âncora por batch + cauda do nível de
+              // extensão; nunca a tupla da mensagem consumida (colidia com o
+              // UNIQUE e descartava o reagendamento como no-op silencioso).
               const extendMessage = createQueueMessage({
                 type: 'DEPLOY_BATCH_SUCCEEDED',
                 taskId: message.taskId,
                 executionId: boundedPostdeployId(`postdeploy-wall-extend-${batchId}-${Date.now()}`),
-                correlationId: message.correlationId ?? message.messageId,
+                correlationId: `${postDeployWallExtendCorrelationAnchor(batchId)}e${budgetExtends + 1}`,
                 causationId: message.messageId,
                 payload: { batchId, retry: true, wallExtend: true },
               })
@@ -2869,11 +3017,17 @@ export class PostDeployVerifier {
             // dedicada; nenhum veredito do modelo é aplicado.
             await this.persistVerification(batchId, 'failed', JSON.stringify({ wall: true, signature }), retryCount + 1)
             await this.safeRecord(batchId, 'postdeploy_physical_wall_rescheduled', { retryCount: retryCount + 1, signature })
+            // Chave lógica PRÓPRIA da fase de retry técnico (subtarefa 2): âncora
+            // por batch + cauda do número do ciclo (`-r<retryCount+1>`); nunca a
+            // tupla `(task_id=message.taskId, correlation_id=mensagem consumida)` —
+            // essa linha já publicada colidia com motor_outbox_logical_key_unique e
+            // descartava o reagendamento como no-op silencioso. Timing preservado ao
+            // histórico (NOW(), sem delay novo).
             const retryMessage = createQueueMessage({
               type: 'DEPLOY_BATCH_SUCCEEDED',
               taskId: message.taskId,
               executionId: buildPostdeployRetryExecutionId(message.executionId, retryCount + 1),
-              correlationId: message.correlationId ?? message.messageId,
+              correlationId: `${postDeployRetryCorrelationAnchor(batchId)}r${retryCount + 1}`,
               causationId: message.messageId,
               payload: { batchId, retry: true },
             })
@@ -3062,12 +3216,15 @@ export class PostDeployVerifier {
         await this.safeRecord(batchId, 'postdeploy_inconclusivo_rescheduled', {
           retryCount: verification.retry_count + 1,
         })
-        // Enqueue retry
+        // Enqueue retry — chave lógica PRÓPRIA da fase de retry técnico
+        // (subtarefa 2): âncora por batch + cauda do ciclo (`-r<retry+1>`); nunca a
+        // tupla da mensagem consumida (colidia com o UNIQUE e descartava o
+        // reagendamento como no-op silencioso). Timing preservado ao histórico.
         const retryMessage = createQueueMessage({
           type: 'DEPLOY_BATCH_SUCCEEDED',
           taskId: message.taskId,
           executionId: buildPostdeployRetryExecutionId(message.executionId, verification.retry_count + 1),
-          correlationId: message.correlationId ?? message.messageId,
+          correlationId: `${postDeployRetryCorrelationAnchor(batchId)}r${verification.retry_count + 1}`,
           causationId: message.messageId,
           payload: { batchId, retry: true },
         })
