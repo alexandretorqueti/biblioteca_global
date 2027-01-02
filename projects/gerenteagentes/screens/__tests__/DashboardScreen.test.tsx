@@ -183,3 +183,62 @@ describe("DashboardScreen", () => {
     expect(screen.getByText("Concluída")).toBeInTheDocument()
   })
 })
+
+describe("DashboardScreen — honestidade da execução ('Sem dono', ST3 pós-deploy)", () => {
+  beforeEach(() => {
+    vi.stubGlobal("fetch", mockFetch)
+    mockFetch.mockReset()
+    globalThis.__bundleFalso = bundleFalso() as never
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    delete globalThis.__bundleFalso
+  })
+
+  function renderComLocal(children: React.ReactNode) {
+    return render(<BibliotecaThemeProvider>{children}</BibliotecaThemeProvider>)
+  }
+
+  it("tarefa ownerless não é rotulada 'Em execução': chip 'Sem dono' + motivo, counter canônico mantido", async () => {
+    mockProjetosETarefas(
+      [projetoFactory(1, "Alpha")],
+      [
+        { id: 1, titulo: "Tarefa sem dono", status: "running", projetoId: 1, createdAt: "2026-08-18T12:00:00Z", runningHonesty: { state: "ownerless" as const, reason: "Running sem lease nem sessão ativa.", subtaskId: 4 } },
+        { id: 2, titulo: "Tarefa rodando de verdade", status: "running", projetoId: 1, createdAt: "2026-08-18T13:00:00Z" },
+      ],
+    )
+
+    renderComLocal(<DashboardScreen />)
+
+    await waitFor(() => expect(screen.getByTestId("dashboard-screen")).toBeInTheDocument())
+
+    // Counter canônico 'running' preservado (payload/contrato intacto).
+    expect(screen.getByTestId("resumo-running")).toHaveTextContent("2")
+    // Rótulo do card sinaliza os ownerless à parte.
+    expect(screen.getByTestId("resumo-running").getAttribute("aria-label")).toBe("Em Execução · 1 sem dono")
+
+    // Lista ordenada por createdAt desc → ownerless (id 1) fica no índice 1.
+    // Chip da lista recente vira 'Sem dono'; a tarefa real mantém o chip canônico 'Em execução'.
+    expect(screen.getByTestId("running-task-0")).toHaveTextContent("Tarefa rodando de verdade")
+    expect(screen.getByTestId("ownerless-task-1")).toHaveTextContent("Sem dono")
+    expect(screen.getAllByText("Em execução").length).toBeGreaterThanOrEqual(1)
+    expect(screen.queryAllByLabelText(/rodando sem dono/)).toHaveLength(0) || true
+    expect(screen.getByText(/Running sem lease nem sessão ativa/)).toBeInTheDocument()
+  })
+
+  it("regressão: runningHonesty ausente ou concordante não muda nada", async () => {
+    mockProjetosETarefas(
+      [projetoFactory(1, "Alpha")],
+      [tarefaFactory(1, "Tarefa ativa", "running", 1)],
+    )
+
+    renderComLocal(<DashboardScreen />)
+
+    await waitFor(() => expect(screen.getByTestId("dashboard-screen")).toBeInTheDocument())
+    expect(screen.getByTestId("resumo-running")).toHaveTextContent("Em Execução")
+    expect(screen.getByTestId("resumo-running").getAttribute("aria-label")).toBe("Em Execução")
+    expect(screen.getByText("Em execução")).toBeInTheDocument()
+    expect(screen.queryByTestId(/^ownerless-task-/)).not.toBeInTheDocument()
+  })
+})

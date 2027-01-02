@@ -41,13 +41,21 @@ const STATUS_DERIVADO_POR_EXT: Record<string, string> = {
   'task-4': 'running',
 };
 
+/** Campos extras (ex.: runningHonesty) injetados no corpo do mock por external_id. */
+let CAMPOS_EXTRAS_POR_EXT: Record<string, unknown> = {};
+
 function montarRequestMock(): ReturnType<typeof vi.fn> {
   return vi.fn((options: Record<string, unknown>, callback: (res: IncomingMessage) => void) => {
     const path = String(options.path ?? '');
     const match = path.match(/\/api\/motor\/task\/([^?]+)/);
     const extId = match ? decodeURIComponent(match[1]) : '';
     const derived = STATUS_DERIVADO_POR_EXT[extId] ?? 'planned';
-    const body = JSON.stringify({ status: derived, subtasks: [] });
+    const camposExtras = CAMPOS_EXTRAS_POR_EXT[extId];
+    const base: Record<string, unknown> = { status: derived, subtasks: [] };
+    if (camposExtras != null && typeof camposExtras === 'object') {
+      Object.assign(base, structuredClone(camposExtras));
+    }
+    const body = JSON.stringify(base);
 
     const request = {
       on: vi.fn(),
@@ -114,6 +122,7 @@ function novoService(tarefasRetornadas: TarefaMock[] = TAREFAS_FIXTURE) {
 }
 
 beforeEach(() => {
+  CAMPOS_EXTRAS_POR_EXT = {};
   vi.mocked(httpsRequest).mockReset();
   vi.mocked(httpRequest).mockReset();
   vi.mocked(httpsRequest).mockImplementation(montarRequestMock() as never);
@@ -156,6 +165,58 @@ describe('GerenteAgentesService — filtro de status derivado em tarefas-com-sta
     await expect(
       service.listarTarefasComStatusCalculado({ id: 640 } as never, { status: 'invalido' }),
     ).rejects.toThrow(/Status inválido: invalido\. Valores aceitos: .*running/);
+  });
+
+  // ---- task-p2-1422 (subtarefa 2): runningHonesty aditivo ----
+
+  it('repassa runningHonesty do motor quando presente no item', async () => {
+    const honestidade = { state: 'ownerless', reason: 'running sem lease e sem sessão ativa / aguardando re-adoção', subtaskId: 99 };
+    CAMPOS_EXTRAS_POR_EXT['task-3'] = { runningHonesty: honestidade };
+    const { service } = novoService(TAREFAS_FIXTURE.filter((t) => t.externalId === 'task-3'));
+
+    const resultado = await service.listarTarefasComStatusCalculado({ id: 640 } as never);
+
+    expect(resultado[0].id).toBe(3);
+    expect(resultado[0].runningHonesty).toEqual(honestidade);
+  });
+
+  it('devolve runningHonesty null quando o motor não envia o campo (legado)', async () => {
+    // Fixture padrão: nenhum external_id tem entrada em RUNNING_HONESTY_POR_EXT.
+    const { service } = novoService();
+
+    const resultado = await service.listarTarefasComStatusCalculado(
+      { id: 640 } as never,
+      { status: 'ready' },
+    );
+
+    expect(resultado.map((t) => t.id)).toEqual([3]);
+    expect(resultado[0].runningHonesty).toBeNull();
+  });
+
+  it('fallback neutro inclui runningHonesty null', async () => {
+    // Resposta do motor fora do contrato (200 com body inválido) → fallback planned + nulls.
+    // O service usa `http://` (motorHttpUrl), então o mock que vale é o de node:http;
+    // re-mockar só https não exercitaria este caminho (bug detectado na subtarefa).
+    vi.mocked(httpRequest).mockImplementation(((options: Record<string, unknown>, callback: (res: IncomingMessage) => void) => {
+      const request = { on: vi.fn(), write: vi.fn(), end: vi.fn(), destroy: vi.fn() };
+      const res = {
+        setEncoding: vi.fn(),
+        statusCode: 200,
+        on: vi.fn((evento: string, handler?: (chunk?: string) => void) => {
+          if (evento === 'data') setImmediate(() => handler?.('{corrompido'));
+          else if (evento === 'end') setImmediate(() => handler?.());
+        }),
+      } as unknown as IncomingMessage;
+      void options;
+      setImmediate(() => callback(res));
+      return request;
+    }) as never);
+    const { service } = novoService(TAREFAS_FIXTURE.filter((t) => t.externalId === 'task-1'));
+
+    const resultado = await service.listarTarefasComStatusCalculado({ id: 640 } as never);
+
+    expect(resultado[0].status).toBe('planned');
+    expect(resultado[0].runningHonesty).toBeNull();
   });
 
   it('combina filtros projetoId e status corretamente', async () => {

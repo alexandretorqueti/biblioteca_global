@@ -33,6 +33,7 @@
 | B2 | Baseline/Testes | Gate de testes não serializa runs por workspace → `npm ci` concorrente corrompe `node_modules` | ALTA | 🔴 ABERTO |
 | B3 | Baseline/Testes | Dedup de gate por `request_message_id` reusa job contaminado → rebloqueia sem reexecutar | ALTA | 🔴 ABERTO |
 | B4 | Baseline/Testes | Teste de UI flaky sob carga (`OperationMapScreen.capacityTabs`) | ALTA | ✅ FIXED `fbd5ec82` (2026-11-19) |
+| B5 | Baseline/Testes | `runBaseline` sobre worktree `integration` sujo carimba commit limpo como verde (falso baseline — bloqueio 5466) | **ALTA** | ✅ FIXED (task fix-baseline-fix-guard-dirty-worktree-2605/s2605; wait_code `baseline_refused_dirty_integration_worktree`) |
 | **M1** | Merge/Conflito | `composeBatch` usa `git cherry` → perde resolução de merge commits | ALTA | 🔴 ABERTO |
 | **M2** | Merge/Conflito | Migrations paralelas renumeradas em linhagens distintas → `deploy_member_conflict` | ALTA | 🟡 ENDEREÇADO (primitiva `renumber_migration`, tarefa 1097) |
 | M3 | Merge/Conflito | Snapshot Drizzle `prevId` colide entre linhagens paralelas | MÉDIA | 🟡 WORKAROUND (regenerar snapshot) |
@@ -164,6 +165,64 @@ completo 3× 1537/1537; validado também na baseline da s1544 (run 1249).
 
 **Ação residual.** Manter em observação; B1 torna o sistema resiliente a flakes
 futuros mesmo sem fix específico de cada teste.
+
+---
+
+### B5 — Baseline falso-verde sobre worktree `integration` sujo ✅ FIXED (bloqueio 5466)
+
+**Sintoma.** Caso prova (2026-12-31, tarefa 1430 / subtarefa 2605): `test_run`
+3782 (`baseline`, commit `cacca72d`, limpo) falha com 16 falhas preexistentes; a
+sessão `baseline_fix` (4287→4291) edita 4 arquivos no worktree `integration` sem
+commitar (conforme contrato — quem commita é `persistBaselineCorrection`); um
+swap de deploy (batch #2062) reentrega a `SUBTASK_EXECUTION_REQUESTED` ao novo
+container. A mensagem reentregue roda `runBaseline` sobre a **working tree suja**
+(`test_run` 3798: 7469/7469, 0 falhas) e grava `commit_sha=cacca72d` — o commit
+limpo, que NÃO contém os fixes. O worktree da subtarefa nasce de `cacca72d`, o
+`post_dev` (3803) reprovou as MESMAS 16 falhas e as classificou como "regressões
+novas" → `subtask_terminal_failure`, bloqueio #5466.
+
+**Causa raiz.** `prepareIntegration` detectava a sujeira (e pulava
+`sync_task_lineage` com `reason='integration_worktree_dirty'`) mas **não expunha
+o sinal**; nenhum ponto antes de `runBaseline` exigia working tree limpa. Quem
+contava o baseline (gate) e quem usava o recurso (estado do disco) decidiam por
+portas distintas — 10ª recorrência da família "gate corrigido num ponto, irmãos
+esquecidos".
+
+**Correção (FIXED).** Invariante de baseline limpo (subtarefa 2605/2815):
+- `GitWorktreePreparer.prepareIntegration` passa a devolver `integrationDirty:
+  { dirty, entries }` (porcelain com untracked, `worktreeDirtyStatus` — fonte
+  única, sem shell-out duplicado no consumidor); pastas ignoradas pelo
+  `.gitignore` não contam (mesmo escopo do `git add -A` do
+  `persistBaselineCorrection`);
+- `SubtaskExecutionConsumer.refuseBaselineOnDirtyIntegration` guarda TODAS as
+  chamadas de `runBaseline` da lane normal (primeira + retry de ambiente) e o
+  `ensureOnDemandBaseline` (caminho análogo noCode-com-diff/recuperação) ANTES de
+  gravar `test_runs phase='baseline'`/`commit_sha=baseCommit` ou preparar o
+  ambiente do gate na integração;
+- sessão `baseline_fix` ativa na corrida residual → adiamento durável
+  (`baseline_fix_session_recovery_owned` — o reconciliador conduz
+  `recoverBaselineFixSession` + `persistBaselineCorrection` e a reentrega roda
+  sobre o commit limpo); sem sessão ativa → `finishPreflightBlock` acionável com
+  wait_code estável **`baseline_refused_dirty_integration_worktree`** citando o
+  caminho do worktree e a ação do monitor (commitar via baseline_fix OU descartar
+  sujeira órfã confirmada). Decisão de design: **nunca auto-limpeza destrutiva**
+  — o `GitOperationStateDetector` classifica apenas operações git em andamento
+  (cherry-pick/merge/rebase), não "sujeira órfã terminal", então não há base
+  segura para descarte automático;
+- regressões: `test/baseline-dirty-integration-guard.test.ts` (sujo sem sessão →
+  bloqueio sem runBaseline/test_run/ambiente; corrida com sessão → adiamento;
+  retry de ambiente reavalia e recusa; `ensureOnDemandBaseline` recusa via erro
+  acionável do gate; limpo → fluxo íntegro não-regressão; sinal real em repo git
+  vivo cobrindo modificado/untracked/ignorado).
+
+**Evidência.** test_runs 3782/3798/3803 (bloqueio #5466); suíte motor-v3 491
+arquivos / 4885 verdes; `npm run build` (tsc) limpo.
+
+**Ação residual.** Nenhuma para o invariante. O lado "sujeira legítima de
+baseline_fix" já é resolvido pela guarda de sessão (subtarefa 1, wait_code
+documentado em `baseline-fix-session-guard.test.ts`); observação: se o Monitor
+passar a classificar sujeira órfã terminal (detector novo), o ramo de descarte
+seguro poderá ser plugado no guard sem mudar o contrato do wait_code.
 
 ---
 
