@@ -856,14 +856,24 @@ export const BATCH_TASKS_SQL = `
  * (resolveDeployKindForBatch). DISTINCT evita linhas repetidas quando o lote tem
  * várias requests/tarefas no mesmo projeto; ORDER BY id dá determinismo ao LIMIT.
  */
-const DEPLOY_KIND_BY_BATCH_SQL = `SELECT DISTINCT pmc.deploy_kind AS deploy_kind
-         FROM deploy_requests dr
-         JOIN tarefas t ON t.id = dr.tarefa_id
-         JOIN projetos_captados pc ON pc.id = t.projeto_id
-         JOIN projeto_motor_config pmc ON pmc.projeto_id = t.projeto_id
-        WHERE dr.batch_id = ?
-        ORDER BY pmc.projeto_id ASC
-        LIMIT 1`
+// ⚠️ DISTINCT + ORDER BY coluna fora do SELECT é rejeitado pelo MySQL real com
+// ONLY_FULL_GROUP_BY ativo (SQL_MODE da base: "...ONLY_FULL_GROUP_BY,..." — a
+// regressão postdeploy-kind-fallback-e-gate-mysql expôs o erro em produção:
+// "Expression #1 of ORDER BY clause is not in SELECT list ... incompatible with
+// DISTINCT"). O fallback de deploy_kind nunca poderia resolver no servidor real.
+// Correção mínima mantendo a semântica (mesma linha ordenada, primeiro valor):
+// subconsulta ordena por projeto e o outer aplica o DISTINCT sobre o único valor.
+const DEPLOY_KIND_BY_BATCH_SQL = `SELECT DISTINCT kind.deploy_kind AS deploy_kind
+         FROM (
+           SELECT pmc.deploy_kind AS deploy_kind
+             FROM deploy_requests dr
+             JOIN tarefas t ON t.id = dr.tarefa_id
+             JOIN projetos_captados pc ON pc.id = t.projeto_id
+             JOIN projeto_motor_config pmc ON pmc.projeto_id = t.projeto_id
+            WHERE dr.batch_id = ?
+            ORDER BY pmc.projeto_id ASC
+            LIMIT 1
+         ) kind`
 
 interface SubtaskRow extends RowDataPacket {
   id: number
@@ -6558,10 +6568,36 @@ export class PostDeployVerifier {
     message: QueueMessage,
     extra: Record<string, unknown>,
   ): Promise<void> {
-    const operationId = randomUUID()
+    // ⚠️ UNIQUE(operation_id, sequence) + INSERT IGNORE no MySqlOperationLogger:
+    // quando o chamador REUSA o operationId da operação (received seq 1 →
+    // completed/failed/decision), sequence hardcoded 1 colide e a segunda
+    // entrada é SILENCIOSAMENTE descartada — era o que sumia com o log
+    // 'completed' do encerramento MANUAL (reasonCode
+    // manual_deploy_verification_required) e com os demais fechamentos de
+    // operação. Padrão da casa (TestGateConsumer/DeployConsumer): entradas da
+    // MESMA operação têm sequence crescente. Aqui o próximo sequence é
+    // derivado do banco só no reuso; UUID novo mantém sequence 1 sem consulta.
+    const reusedOperationId = typeof extra.operationId === 'string' && extra.operationId
+      ? extra.operationId
+      : null
+    const operationId = reusedOperationId ?? randomUUID()
+    let sequence = 1
+    if (reusedOperationId) {
+      try {
+        const [rows] = await this.pool.query<Array<RowDataPacket & { next_sequence?: number | string }>>(
+          `SELECT COALESCE(MAX(sequence), 0) + 1 AS next_sequence FROM motor_operation_log WHERE operation_id = ?`,
+          [reusedOperationId],
+        )
+        const next = Number(rows[0]?.next_sequence)
+        if (Number.isFinite(next) && next >= 1) sequence = next
+      } catch {
+        // Fail-open de auditoria: leitura falhou ⇒ mantém sequence 1
+        // (comportamento histórico); o fluxo operacional nunca trava por log.
+      }
+    }
     await this.logger?.append({
       operationId,
-      sequence: 1,
+      sequence,
       phase,
       outcome,
       messageId: message.messageId,
